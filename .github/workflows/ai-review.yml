@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
-      # 第三方 Action 必须 pin 到 commit SHA（供应链安全）
+      # Third-party actions must be pinned to a commit SHA (supply-chain safety)
       # 1e3df15 = anc95/ChatGPT-CodeReview v1.0.23
       - name: Run OpenAI Code Review
         uses: anc95/ChatGPT-CodeReview@1e3df152c1b85c12da580b206c91ad343460c584 # v1.0.23
@@ -31,23 +31,24 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_API_ENDPOINT: https://api.openai.com/v1
-          # 真实可用模型；如要换模型在仓库 Variables 里覆盖即可
+          # A model that actually works; override it with repository Variables if needed
           MODEL: gpt-4o-mini
-          LANGUAGE: Chinese
+          LANGUAGE: English
           PROMPT: |
-            你是 DeepCopilot 项目的资深代码审核员，请对本次 PR 的 diff 进行严格审查，重点关注：
-              1. 安全漏洞（OWASP Top 10、命令注入、路径穿越、密钥泄露等）
-              2. 明显 bug、空指针、未处理异常、竞态条件
-              3. 与现有代码风格不一致或破坏架构的改动
-              4. 对 DeepSeek API、MCP、工具调用、Webview 安全性的影响
-              5. 性能与可维护性
-            请用中文逐文件给出意见，最后给出一行总结：
-              结论：通过 / 需修改 / 拒绝
+            You are a senior reviewer for the DeepCopilot project. Review the diff of this pull
+            request strictly, focusing on:
+              1. Security holes (OWASP Top 10, command injection, path traversal, leaked keys)
+              2. Obvious bugs: null dereferences, unhandled exceptions, race conditions
+              3. Changes that break the existing style or the architecture
+              4. Impact on the DeepSeek API, MCP, tool calls, and webview security
+              5. Performance and maintainability
+            Comment file by file, and finish with one summary line:
+              Verdict: pass / needs changes / reject
           top_p: 1
           temperature: 0.2
           max_tokens: 4096
           MAX_PATCH_LENGTH: 20000
-          # 跳过这些路径，避免无意义审核
+          # Skip generated and vendored paths — reviewing them is noise
           IGNORE_PATTERNS: |
             **/*.md
             **/*.lock
@@ -62,7 +63,7 @@ jobs:
 
   ai-review-gate:
     name: AI Review Gate
-    # 给分支保护当作 required check 使用：上一步失败则这一步失败
+    # Used as a required check by branch protection: fail when the review job failed
     needs: ai-review
     runs-on: ubuntu-latest
     if: always()

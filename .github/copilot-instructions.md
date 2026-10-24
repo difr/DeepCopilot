@@ -1,40 +1,45 @@
-# DeepCopilot 项目级 Copilot / AI 审核指引
+# DeepCopilot project rules for Copilot / AI review
 
-> 本文件会被 GitHub Copilot Code Review、Copilot Chat 以及 `.github/workflows/ai-review.yml`
-> 中的 DeepSeek 审核器读取，作为审查 PR 时的项目上下文。
+> Read by GitHub Copilot Code Review and Copilot Chat as project context for a pull request.
+> DeepCopilot itself also loads this file as workspace instructions on every turn, so everything
+> here has to hold while working on the code, not only while reviewing a diff. Rules that exist
+> purely for the shape of a review belong in `.github/workflows/ai-review.yml`, where the CI
+> reviewer gets its prompt.
 
-## 项目概述
-DeepCopilot 是一个 VS Code 扩展，核心能力：
-- 通过 **DeepSeek API** 提供对话式编程助手
-- 在 webview 中渲染聊天 UI（`media/`、`src/webview/`）
-- 通过工具调用（`src/tools/`）让模型读写文件、执行命令、抓取网页
-- 提供 MCP 集成（`src/mcp.js`）和技能（skills）扩展点
+## Project overview
 
-## 技术栈
-- Node.js + JavaScript（不是 TS）
+DeepCopilot is a VS Code extension:
+
+- a conversational coding assistant backed by the DeepSeek API
+- a chat UI rendered in a webview (`media/`, `src/webview/`)
+- tool calls (`src/tools/`) that let the model read and write files, run commands, fetch pages
+- MCP integration (`src/mcp.js`) and skills as extension points
+
+## Stack
+
+- Node.js + JavaScript (not TypeScript)
 - VS Code Extension API
-- esbuild 打包（`esbuild.config.js`）
-- Webview + 原生 HTML/CSS/JS（KaTeX、DOMPurify）
+- esbuild bundle (`esbuild.config.js`)
+- webview with plain HTML/CSS/JS (KaTeX, DOMPurify)
 
-## 审查时必须关注的红线
-1. **密钥与凭据**：禁止把 API Key、token 硬编码进任何文件；禁止在日志/异常里打印完整 key。
-2. **命令执行安全**：`src/tools/exec.js`、`src/tools/shell.js` 涉及命令执行，必须确认：
-   - 不接受未经检查的用户拼接命令
-   - 没有 `shell: true` + 用户输入直拼
-3. **文件系统**：`src/tools/file-read.js`、`file-write.js` 要确认路径在工作区内，防止 `..` 路径穿越。
-4. **Webview CSP**：`src/webview/html.js` 修改时，CSP 不能放宽到 `unsafe-eval`、`unsafe-inline`（除已存在的 nonce 模式）。
-5. **网络抓取**：`src/tools/web-fetch.js`、`web-search.js` 不得绕过用户授权、不得允许 `file://`、`localhost` SSRF。
-6. **依赖变更**：`package.json` 增删依赖必须在 PR 描述里说明用途，拒绝引入已知废弃 / 高危包。
+## Red lines
 
-## 代码风格
-- 使用 2 空格缩进、单引号、必要时分号
-- 错误必须通过 `src/errors.js` 中的工具处理，不要 `console.log` 调试代码
-- UI 文案统一通过 `src/utils/strings.js`（English-only，`t()`/`tf()`）
-- 路径相关用 `src/utils/paths.js`，不要直接拼字符串
+1. **Secrets and credentials.** Never hard-code an API key or token into any file, and never log
+   a key in full — not in output, not in an exception message.
+2. **Command execution.** `src/tools/exec.js` and `src/tools/shell.js` run commands: no unchecked
+   user input concatenated into a command line, and never `shell: true` together with raw input.
+3. **Filesystem.** `src/tools/file-read.js` and `file-write.js` must keep every path inside the
+   workspace; a `..` segment must not escape it.
+4. **Webview CSP.** In `src/webview/html.js` the CSP must not loosen to `unsafe-eval` or
+   `unsafe-inline`, except for the existing nonce scheme.
+5. **Network access.** `web-fetch.js` and `web-search.js` must not bypass the user's consent and
+   must not allow `file://` or SSRF against localhost.
+6. **Dependencies.** Every addition or removal in `package.json` needs its purpose stated in the
+   PR description; abandoned and high-risk packages are refused.
 
-## 审核结论格式
-请在审查最后一行给出明确结论：
+## Code style
 
-> 结论：通过 / 需修改 / 拒绝
-
-需修改 / 拒绝时必须列出具体修改项，便于贡献者跟进。
+- 2-space indent, single quotes, semicolons where needed
+- errors go through the helpers in `src/errors.js`; no `console.log` debugging
+- UI strings go through `src/utils/strings.js` (English-only, `t()` / `tf()`)
+- paths go through `src/utils/paths.js`; never join them by hand

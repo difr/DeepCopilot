@@ -30,7 +30,7 @@ jobs:
 
       - name: Run ESLint
         run: npm run lint
-        # 零警告容忍模式，任何 error 均阻断 PR
+        # Zero-warning mode: any error blocks the PR
 
   npm-audit:
     name: npm audit

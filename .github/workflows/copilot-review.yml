@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   request-copilot-review:
-    # 草稿 PR 不触发，避免浪费配额
+    # Drafts do not trigger, to save the review quota
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
@@ -20,8 +20,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          # 通过 GraphQL 把官方 Copilot reviewer bot 加入 PR
-          # 如果当前仓库/账号未启用 Copilot code review，这一步会失败但不会阻塞 PR
+          # Ask GitHub to add the official Copilot reviewer via GraphQL
+          # If Copilot code review is not enabled for this repo, the call fails and is ignored
           set +e
           gh api graphql -f query='
             mutation($pullRequestId: ID!) {

@@ -20,7 +20,8 @@ jobs:
       - name: Count effective changed lines
         id: count
         run: |
-          # 排除无需审查的文件，只统计有效业务代码变更行数
+          # Count only changes to real code: locks, docs, generated bundles and release
+          # artifacts do not need a review.
           ADDED=$(git diff --numstat origin/${{ github.base_ref }}...HEAD -- \
             ':(exclude)*.lock' \
             ':(exclude)*.md' \
@@ -35,7 +36,7 @@ jobs:
             ':(exclude)refine-logs/**' \
             | awk '{added+=$1; removed+=$2} END {print added+removed}')
           echo "lines=${ADDED:-0}" >> "$GITHUB_OUTPUT"
-          echo "有效变更行数: ${ADDED:-0}"
+          echo "effective changed lines: ${ADDED:-0}"
 
       - name: Comment warning on large PR
         if: ${{ steps.count.outputs.lines > 500 }}
@@ -44,8 +45,8 @@ jobs:
         run: |
           gh pr comment ${{ github.event.pull_request.number }} \
             --repo ${{ github.repository }} \
-            --body "⚠️ **PR 偏大**：有效变更约 **${{ steps.count.outputs.lines }} 行**（建议阈值 500 行）。
+            --body "⚠️ **Large pull request**: about **${{ steps.count.outputs.lines }} effective changed lines** (the suggested threshold is 500).
 
-          AI 审查在超大 diff 下质量会下降，建议：
-          - 将无关改动拆分为独立 PR
-          - 确保每个 PR 只聚焦一个功能或修复"
+          Review quality drops on very large diffs. Consider:
+          - splitting unrelated changes into separate pull requests
+          - keeping each pull request focused on one feature or fix"

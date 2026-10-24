@@ -7,7 +7,7 @@ on:
     types: [opened, synchronize, reopened]
     branches: [main]
   schedule:
-    # 每周一 03:17 UTC 跑一次全量扫描，避免 main 长期不动漏掉新规则
+    # Weekly full scan at 03:17 UTC, so a quiet main branch still picks up new rules
     - cron: '17 3 * * 1'
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           queries: security-extended,security-and-quality
-          # 跳过打包后的产物、第三方库、release 资源
+          # Skip build output, vendored libraries and release assets
           config: |
             paths-ignore:
               - 'out/**'

@@ -22,4 +22,4 @@ jobs:
         with:
           configFile: commitlint.config.mjs
           failOnErrors: false
-          # 检查 PR 中所有 commit，仅警告不阻塞合并
+          # Lint every commit in the PR; warnings only, merging is not blocked
