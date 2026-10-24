@@ -18,7 +18,6 @@ const { t }            = require('../utils/strings');
 const { wsRoot, resolvePath } = require('../utils/paths');
 const { str, arr } = require('../utils/settings');
 const { runHooks }     = require('../hooks');
-const { resolveInteractionMode } = require('./compact-request');
 const { mcpManager }   = require('../mcp');
 const { lineDiffStats } = require('./diff-utils');
 
@@ -38,6 +37,8 @@ class ToolExecutor {
     // Read-only tools whose results can be cached until workspace changes.
     static CACHEABLE = new Set(['read_file', 'grep_search', 'find_files', 'list_dir', 'web_search', 'web_fetch', 'fetch_top', 'diff_files']);
     // Mutating tools that invalidate the file cache after execution.
+    // save_plan is missing on purpose: the plan file is the deliverable of a plan turn, so it is
+    // written even under approvalMode 'readonly'.
     static MUTATING  = new Set(['write_file', 'str_replace_in_file', 'apply_patch', 'run_shell', 'run_shell_bg', 'skill_create', 'memory_write']);
     // Maximum cached entries per run; oldest entry is evicted on overflow (insertion-order LRU).
     static CACHE_MAX_ENTRIES = 200;
@@ -490,15 +491,10 @@ class ToolExecutor {
         if (denyList.includes(name)) return `Denied by configuration: ${name} is in denyTools.`;
 
         const isMutating = ToolExecutor.MUTATING.has(name);
+        /* Plan mode is a goal, not a permission level: it lives in the system prompt and in
+           save_plan, and it never touches approvalMode. What the executor allows is whatever the
+           user chose, so this guard reads that and nothing else. */
         if (approvalMode === 'readonly' && isMutating) return t('deniedReadonly');
-
-        // Issue #66: Plan mode is a soft "readonly" enforced at the executor.
-        // The system prompt also instructs the model to stay read-only, but
-        // we still guard the executor in case the model ignores the prompt.
-        const interactionMode = resolveInteractionMode(cfg);
-        if (interactionMode === 'plan' && isMutating) {
-            return `PLAN_MODE_FORBIDDEN: ${name} is a write/exec tool and is disabled in Plan mode. Stay read-only (read_file, grep_search, list_dir, find_files, diff_files, web_search, web_fetch, fetch_top, update_plan) and produce a plan for the user to review. The user can switch to Agent mode to execute it.`;
-        }
 
         const skipApproval = autoApprove.includes(name);
 

@@ -313,9 +313,9 @@
           ],
           "enumDescriptions": [
             "Agent — model can autonomously call tools (file reads, edits, shell, etc.). Recommended for coding tasks.",
-            "Plan — model can only use read-only tools to explore and produce a plan. All write/shell tools are blocked. Switch to Agent mode to execute the plan."
+            "Plan — the turn produces a plan for review: investigation, no code edits. Shell commands and memory notes stay available; what needs approval follows the approval mode."
           ],
-          "description": "Interaction mode. Agent: full tool access. Plan: read-only exploration + plan generation, no writes or shell commands."
+          "description": "Interaction mode. Agent: full tool access. Plan: investigation and a reviewable plan, no code edits."
         },
         "deepCopilot.inlineCompletion.enable": {
           "type": "boolean",

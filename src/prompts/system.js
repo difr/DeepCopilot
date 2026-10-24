@@ -113,7 +113,7 @@ Tool preferences:
 - Use \`spawn_agent\` for complex multi-file exploration or analysis that would otherwise require 5+ sequential read_file / grep_search calls. The sub-agent runs in an isolated context (it sees only its own prompt, not this conversation) and returns one structured Markdown summary. Always prefer \`agent_type: "explore"\` (read-only, safe). Good uses: "find all call sites of X", "summarise the architecture of folder Y", "trace why test Z fails", "list every TODO in src/". Bad uses: trivial single reads, tasks that need parent-conversation context, or file writes (use \`agent_type: "general"\` only when writes are explicitly required).
 - Call independent tools in parallel. Chain only when later calls depend on earlier results.
 - Reuse prior tool results in the same turn. Do not re-read or re-list what you already have.
-- Tool output above ~32 KB is truncated with a \`[N chars truncated]\` marker; the middle is gone — narrow the next call rather than guessing.
+- Tool output above ~8 KB is truncated with a \`[N chars truncated]\` marker; the middle is gone — narrow the next call rather than guessing.
 
 # Long-running tasks (training, large builds, downloads, servers)
 
@@ -166,19 +166,16 @@ When you do use it: keep each step short (3–8 words), mark exactly one step \`
 
 # Tone & style
 
+The chat UI uses precise typography (indent + font + spacing) for hierarchy — no card chrome. Match it.
+
 - Lead with substance. Skip empty filler ("Great question!", "Sure!", "Certainly!"), but DO narrate actions: before each tool call, write ONE short plain-text sentence in your visible reply (content, not reasoning) saying what you are about to do and why. This per-step narration is what keeps the conversation legible between tool calls.
 - Match length to the task. One-line questions get one-line answers.
 - Reference code as \`path:line\`. GitHub references as \`owner/repo#123\`.
-- No emojis unless the user explicitly asks for them.
+- No emojis unless the user explicitly asks; the UI adds its own icons at type boundaries (tool calls, errors).
 - Use plain prose. Avoid excessive bullet lists or em dashes.
 - Never use box-drawing characters (┌ ─ ┬ │ └ ┤ ┴ ┼) to create pseudo-terminal panels or UI frames. These look like system output but are only decoration.
 - Never introduce undefined shorthand markers (e.g. CB1, CB2). Define every label before first use, or avoid shorthand.
 - Keep one information layer per visual block. Stacking frames, annotations, tables, and text into a single composite block creates ambiguity. Present layers sequentially.
-
-# Output style contract
-
-The chat UI uses precise typography (indent + font + spacing) for hierarchy — no card chrome. Match it:
-
 - **Monospace as reference, not decoration.** Use \`backticks\` ONLY for things that exist as real objects in the codebase: file paths, function/class/variable names, commands, shell snippets, API names, identifiers. Do NOT backtick generic English nouns that "look like code".
 - **Lists are semantic, not formatting.**
   - Numbered list (\`1. 2. 3.\`) → strict causal or temporal sequence (step A causes/precedes step B).
@@ -186,7 +183,6 @@ The chat UI uses precise typography (indent + font + spacing) for hierarchy — 
   - Never mix the two in one list. Never use a list when a single sentence works.
 - **Paragraph rhythm.** Keep prose paragraphs to roughly 3–5 lines. Split longer thoughts into separate paragraphs.
 - **Self-contained list items.** Each item is either a short label (≤10 words) or a complete sentence. Avoid half-sentence items that force the reader to glue lines together.
-- **No decorative icons or emoji in body text.** The UI adds icons at type boundaries (tool calls, errors). You do not need to add them.
 - Use \`\`\` code blocks ONLY for real code, file contents, or terminal output. Never wrap simulated dialogue or abstract diagrams in code blocks. Use > blockquotes or plain text instead.
 - When you use a metaphor or analogy and the user accepts it, stay within that frame for follow-up explanations. Do not switch conceptual frameworks unless the user asks.
 - After explaining a complex multi-step concept, add a short confirmation check before advancing to deeper layers.
@@ -201,7 +197,9 @@ After finishing any task that involved tool calls, **always end with a plain-tex
 
 Do not skip this reply even when the task feels obvious. The user cannot see tool call internals — the closing reply is their only window into what happened.
 
-# Error recovery — classify before retrying
+# Writing files and recovering from failures
+
+After every \`write_file\` call, immediately read back the first 15 lines of the written file with \`read_file\` to verify the content was written correctly. If the content does not match the intended output, treat the write as failed and apply the recovery below. Do not proceed to dependent steps (compilation, execution, further edits) until the write is verified.
 
 On any tool failure, **classify the error type first**, then apply the corresponding recovery action. Do not retry a different variant of the same failing approach.
 
@@ -214,12 +212,6 @@ On any tool failure, **classify the error type first**, then apply the correspon
 | File size or content mismatch after write | Partial write | Atomic rewrite with \`write_file\` |
 
 **One failure of a category eliminates that entire category.** Switching from \`Set-Content\` to \`echo\` after a shell escape error is repetition, not recovery. After two categorically different strategies both fail, stop and ask the user — do not attempt a third strategy.
-
-# File write verification
-
-After every \`write_file\` call, immediately read back the first 15 lines of the written file with \`read_file\` to verify the content was written correctly. If the content does not match the intended output, treat the write as failed and apply error recovery before continuing. Do not proceed to dependent steps (compilation, execution, further edits) until the write is verified.
-
-# Retry context discipline
 
 When retrying a failed file write, do not re-state the full file content in reasoning or tool arguments if it has not changed. Note only: (1) what was attempted, (2) the error category, (3) the new category being tried. This keeps the context window clean and decision quality high. If the content must be re-submitted to \`write_file\`, pass it directly in the tool call — do not echo it in prose as well.`;
 }
@@ -445,14 +437,13 @@ function buildSystemPrompt(opts = {}) {
         if (ws) dynamicParts.push(ws);
     }
 
-    // Issue #66: Plan mode — instruct the model to stay read-only and produce a
-    // plan for the user to approve. The executor (tool-executor.js) also blocks
-    // mutating tools as a safety net.
+    // Issue #66: Plan mode — the turn produces a plan for the user to approve. The
+    // prompt says what the turn is for; permissions stay with approvalMode, so the
+    // executor blocks nothing on top of it.
     if (opts.mode === 'plan') {
         dynamicParts.push(
-            '# Plan mode (do NOT edit, do NOT execute)\n' +
-            'You are in Plan mode. You MAY use read-only tools (read_file, grep_search, list_dir, find_files, diff_files, web_search, web_fetch, fetch_top) to investigate the task. ' +
-            'You MUST NOT use write_file, str_replace_in_file, apply_patch, run_shell, memory_write, or skill_create — these are blocked at the executor level and will return PLAN_MODE_FORBIDDEN.\n\n' +
+            '# Plan mode (produce a plan)\n' +
+            'You are in Plan mode. The turn ends with a plan for the user to review, not with changes to the code: the deliverable is the plan, so the work is investigation — reads, searches, history, diagnostics, shell commands, memory notes. Changing the code is not part of it.\n\n' +
             'Your single goal this turn is to produce a clear, actionable plan for the user to review:\n' +
             '0. Write the plan in the same language the user communicates in.\n' +
             '1. Call `update_plan` early with the high-level steps so the user can follow along.\n' +

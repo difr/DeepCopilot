@@ -85,7 +85,7 @@ You only need the following keys to get started — at minimum just the first on
 | **English-only UI** — every user-visible string lives in `src/utils/strings.js` |
 | **Skills system** — define reusable SKILL.md packs in `~/.deepcopilot/skills` (or `~/.claude/skills`, `~/.copilot/skills`); YAML frontmatter for workspace gating, invoke via `/skill` or the model's `skill_invoke` tool |
 | **Inline FIM completions** — DeepSeek ghost-text suggestions as you type; `Tab` to accept; off by default (`deepCopilot.inlineCompletion.enable`) |
-| **Plan mode** — read-only investigation mode; agent can read/search but never write or run shell commands |
+| **Plan mode** — a turn that investigates and ends with a reviewable plan in `.deep-copilot/plans/`, no code edits |
 | **Ecosystem AI-rule discovery** — auto-injects `DEEPCOPILOT.md`, `.github/copilot-instructions.md`, `AGENTS.md`, `.cursor/rules/*.mdc`, `CLAUDE.md` |
 | **Context window management** *(new in 0.41.0)* — structure-aware truncation, per-file dedup, rolling summary; `/compact [focus]` force-compacts, `/context` opens a token breakdown, `/fork [name]` branches a new session from any message |
 | **Footer context ring** *(new in 0.41.0)* — ring indicator next to the footer ramps green → yellow → orange → red across 60 / 85 / 100% thresholds; click to open the same breakdown as `/context` |
@@ -191,7 +191,7 @@ Chat, tool and shell settings live under the `deepseekAgent.*` namespace in
 | `deepseekAgent.subAgentModel` | *(empty → provider `subAgentModel`)* | Model used by `spawn_agent` sub-agents |
 | `deepseekAgent.approvalMode` | `manual` | Tool approval policy for `write_file` / `run_shell` |
 | `deepseekAgent.fastThinking` | `false` | Fold reasoning (Thinking) sections while a turn runs: they appear collapsed and their text is not rendered per delta. Click a section to expand it |
-| `deepseekAgent.interactionMode` | `agent` | `agent` (full tools) / `ask` / `plan` (read-only) |
+| `deepseekAgent.interactionMode` | `agent` | `agent` (full tools) / `plan` (investigation and a reviewable plan, no code edits) |
 | `deepseekAgent.autoApproveTools` | `[]` | Tool names to always auto-approve |
 | `deepseekAgent.denyTools` | `[]` | Tool names to always deny |
 | `deepseekAgent.includeMcpTools` | `true` | Include MCP tools in every request |
