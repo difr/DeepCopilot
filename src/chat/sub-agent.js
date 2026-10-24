@@ -22,6 +22,7 @@ const { chatToolDefs, buildRequestMessages } = require('./compact-request');
 const { mcpManager }     = require('../mcp');
 const { autoCompactIfNeeded } = require('./compact');
 const { readCompactPolicy } = require('./compact-policy');
+const { capForModel } = require('../tools/utils');
 
 const READ_ONLY_TOOLS = new Set([
     'read_file', 'list_dir', 'grep_search', 'find_files',
@@ -356,9 +357,11 @@ class SubAgentRunner {
                     return { id: tc.id, result };
                 }));
 
-                // Push tool results in the original order (API requires tool_call_id order)
+                // Push tool results in the original order (API requires tool_call_id order).
+                // Capped like the parent's: a read-only tool that outgrows MAX_OUTPUT would
+                // otherwise flood the child's context, and the child is the same model.
                 for (const { id, result } of toolResults) {
-                    childRun.messages.push({ role: 'tool', tool_call_id: id, content: String(result) });
+                    childRun.messages.push({ role: 'tool', tool_call_id: id, content: capForModel(String(result)) });
                 }
             } // end while
 

@@ -10,7 +10,7 @@ const vscode   = require('vscode');
 
 const { wsRoot, resolvePath } = require('../utils/paths');
 const { t }                   = require('../utils/strings');
-const { truncate, ensurePathAllowed } = require('./utils');
+const { capForModel, ensurePathAllowed, MAX_OUTPUT } = require('./utils');
 const { readFileText, createDecodedStream, decodeBuf, resolveEncoding } = require('../utils/encoding');
 
 // ─── Search engine detection ─────────────────────────────────────────────────
@@ -118,7 +118,6 @@ function runArgv(file, argv, opts = {}) {
 // ─── Large-file helpers ───────────────────────────────────────────────────────
 
 const MAX_DIRECT_READ  = 10 * 1024 * 1024; // 10 MB  — above this, use streaming
-const MAX_OUTPUT_CHARS = 32000;             // matches truncate() default
 
 /**
  * Stream-read only the requested line range — safe for files of any size.
@@ -138,7 +137,7 @@ function readLineRangeStreamed(fp, startLine, endLine) {
 
         let lineNum  = 0;
         const lines  = [];
-        let outChars = 0;
+        let outBytes = 0;
         let capped   = false;
 
         const close = () => {
@@ -153,10 +152,10 @@ function readLineRangeStreamed(fp, startLine, endLine) {
             if (capped) return;
             if (lineNum >= s && lineNum < e) {
                 const entry = `${lineNum + 1}: ${line}`;
-                outChars += entry.length + 1;
-                if (outChars > MAX_OUTPUT_CHARS) {
+                outBytes += Buffer.byteLength(entry, 'utf8') + 1;
+                if (outBytes > MAX_OUTPUT) {
                     capped = true;
-                    lines.push(`\n... [output capped at ${MAX_OUTPUT_CHARS} chars — narrow the range] ...`);
+                    lines.push(`\n... [output capped at ${MAX_OUTPUT} bytes — narrow the range] ...`);
                     close();
                     return;
                 }
@@ -264,7 +263,7 @@ async function toolReadFile(args) {
             const lines = text.split('\n');
             const s = Math.max(0, (args.start_line || 1) - 1);
             const e = args.end_line || lines.length;
-            return truncate(lines.slice(s, e).map((l, i) => `${s + i + 1}: ${l}`).join('\n'));
+            return capForModel(lines.slice(s, e).map((l, i) => `${s + i + 1}: ${l}`).join('\n'));
         }
         // Issue #142 P2-4: nudge the model toward sub-agents / ranged reads
         // for medium-large files that would otherwise burn a lot of context.
@@ -272,10 +271,10 @@ async function toolReadFile(args) {
             const kb = Math.round(fileSize / 1024);
             const hint = `\n\n[hint] this file is ${kb} KB — consider \`spawn_agent\` (agent_type=explore) for analysis, or \`read_file\` with start_line/end_line to read a focused range, to save context.`;
             // Reserve hint length in the truncate budget so the combined output
-            // still fits in MAX_OUTPUT_CHARS (Copilot review feedback).
-            return truncate(text, MAX_OUTPUT_CHARS - hint.length) + hint;
+            // still fits in MAX_OUTPUT (Copilot review feedback).
+            return capForModel(text, MAX_OUTPUT - Buffer.byteLength(hint, 'utf8')) + hint;
         }
-        return truncate(text);
+        return capForModel(text);
     } catch (e) { return `Error: ${e.message}`; }
 }
 
@@ -286,7 +285,7 @@ async function toolListDir(args) {
         const dp = resolvePath(args.path || '.');
         if (!await ensurePathAllowed(dp, 'read')) return t('blockedOutsideWs');
         const entries = fs.readdirSync(dp, { withFileTypes: true });
-        return truncate(entries.map(e => e.isDirectory() ? e.name + '/' : e.name).join('\n') || '(empty)');
+        return capForModel(entries.map(e => e.isDirectory() ? e.name + '/' : e.name).join('\n') || '(empty)');
     } catch (e) { return `Error: ${e.message}`; }
 }
 
@@ -378,7 +377,7 @@ async function toolGrepSearch(args) {
                 : '';
             return '(no matches)' + hint;
         }
-        return truncate(out.split(/\r?\n/).slice(0, 200).join('\n'));
+        return capForModel(out.split(/\r?\n/).slice(0, 200).join('\n'));
     } catch (e) { return `Error: ${e.message}`; }
 }
 
@@ -396,7 +395,7 @@ async function toolFindFiles(args) {
             const r = runArgv(rg, ['--files', '--glob', pattern, '--max-filesize', '4M', '--', root]);
             if (r.error) return `Error: ${r.error.message}`;
             const lines = (r.stdout || '').trim().split(/\r?\n/).filter(Boolean).slice(0, max);
-            return truncate(lines.join('\n') || '(no matches)');
+            return capForModel(lines.join('\n') || '(no matches)');
         }
         try {
             // Without rg, scope the search to `root` via RelativePattern —
@@ -411,7 +410,7 @@ async function toolFindFiles(args) {
             const uris = await vscode.workspace.findFiles(relPattern, '**/node_modules/**', max);
             // Match rg output shape: paths relative to the workspace root.
             const lines = uris.map(u => vscode.workspace.asRelativePath(u)).filter(Boolean).slice(0, max);
-            return truncate(lines.join('\n') || '(no matches)');
+            return capForModel(lines.join('\n') || '(no matches)');
         } catch (e) { return `Error: ${e.message}`; }
     } catch (e) { return `Error: ${e.message}`; }
 }

@@ -113,7 +113,7 @@ Tool preferences:
 - Use \`spawn_agent\` for complex multi-file exploration or analysis that would otherwise require 5+ sequential read_file / grep_search calls. The sub-agent runs in an isolated context (it sees only its own prompt, not this conversation) and returns one structured Markdown summary. Always prefer \`agent_type: "explore"\` (read-only, safe). Good uses: "find all call sites of X", "summarise the architecture of folder Y", "trace why test Z fails", "list every TODO in src/". Bad uses: trivial single reads, tasks that need parent-conversation context, or file writes (use \`agent_type: "general"\` only when writes are explicitly required).
 - Call independent tools in parallel. Chain only when later calls depend on earlier results.
 - Reuse prior tool results in the same turn. Do not re-read or re-list what you already have.
-- Tool output above ~8 KB is truncated with a \`[N chars truncated]\` marker; the middle is gone — narrow the next call rather than guessing.
+- Tool output is capped before it reaches you: 8 KB per stream from \`run_shell\`, 32 KB for any other tool. The cut keeps the head and the tail and is marked \`[N chars truncated]\`; the middle is gone — narrow the next call rather than guessing.
 
 # Long-running tasks (training, large builds, downloads, servers)
 

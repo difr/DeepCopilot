@@ -372,6 +372,9 @@ async function toolRunShell(args, ctx = {}) {
     }
 
     const MAX_BUF       = 10 * 1024 * 1024;
+    /* What the model actually receives. Matches VIEW_LIMIT in tool-executor.js: past this
+       point the text stops being useful and starts costing prompt tokens. */
+    const MAX_STDOUT    = 8000;
     const MAX_TIMEOUT_MS = 1_800_000;                                       // 30 min hard cap (raised from 5 min — issue #122; for tasks > 30 min use run_shell_bg)
     const STALL_PROBE_MS = 15_000;                                          // heartbeat every 15s when no output
     // Normalize args.timeout_ms: tolerate strings, NaN, negatives, etc.
@@ -478,8 +481,8 @@ async function toolRunShell(args, ctx = {}) {
             // the process continue running.  The agent should switch to
             // run_shell_bg for tasks expected to exceed the timeout, or use
             // read_terminal to poll the VS Code integrated terminal.
-            const partialOut = stdoutBuf.replace(/\s+$/, '');
-            const partialErr = stderrBuf.replace(/\s+$/, '');
+            const partialOut = truncate(stdoutBuf.replace(/\s+$/, ''), MAX_STDOUT);
+            const partialErr = truncate(stderrBuf.replace(/\s+$/, ''), MAX_STDOUT);
             const silentSec  = Math.round((Date.now() - lastOutputAt) / 1000);
             try { Logger.info('SHELL_TIMEOUT_BACKGROUND', { pid: proc.pid ?? null, timeoutMs, silentSec, command }); } catch {}
             settle({
@@ -559,8 +562,16 @@ async function toolRunShell(args, ctx = {}) {
         proc.on('error', (err) => settle(`Error: ${err.message}`));
 
         proc.on('close', (code, signal) => {
-            const stdout = stdoutBuf.replace(/\s+$/, '');
-            const stderr = stderrBuf.replace(/\s+$/, '');
+            /* stdout and stderr go into the model's context as separate fields, so the
+               truncate() applied to `text` below never reached them: one `git show` of an
+               8 MB file put 4.5 MB into a single tool result. Cap both here, keeping the
+               head and the tail — the same shape truncate() uses. */
+            const rawOut = stdoutBuf.replace(/\s+$/, '');
+            const rawErr = stderrBuf.replace(/\s+$/, '');
+            const cutOut = rawOut.length > MAX_STDOUT;
+            const cutErr = rawErr.length > MAX_STDOUT;
+            const stdout = cutOut ? truncate(rawOut, MAX_STDOUT) : rawOut;
+            const stderr = cutErr ? truncate(rawErr, MAX_STDOUT) : rawErr;
             if (killedByAbort) return settle('Error: aborted by user');
             // Note: killedByTimeout is no longer used (timeout now hands back
             // control without killing).  If the process closes after timeout
@@ -584,7 +595,7 @@ async function toolRunShell(args, ctx = {}) {
                 exitCode,
                 stdout,
                 stderr,
-                truncated: combinedSize >= MAX_BUF,
+                truncated: combinedSize >= MAX_BUF || cutOut || cutErr,
                 text,
                 ...(approvalNote ? { approval: approvalNote } : {}),
             });

@@ -20,6 +20,7 @@ const { str, arr } = require('../utils/settings');
 const { runHooks }     = require('../hooks');
 const { mcpManager }   = require('../mcp');
 const { lineDiffStats } = require('./diff-utils');
+const { capForModel }     = require('../tools/utils');
 
 const {
     toolReadFile, toolListDir, toolGrepSearch, toolFindFiles,
@@ -177,13 +178,16 @@ class ToolExecutor {
         const ok = (exitCode !== undefined)
             ? (exitCode === 0)
             : !result.startsWith('Error');
-        Logger.info('TOOL_RESULT', { id: tc.id, name: tc.name, elapsed_ms: elapsedMs, ok, output: result.slice(0, 2000) });
-        // The webview renders this string, so it is capped — but the cap belongs to the payload,
-        // not to the JSON envelope: chopping the envelope leaves invalid JSON, and the pane falls
-        // back to raw text instead of showing the output.
+        /* Two ceilings. The pane gets VIEW_LIMIT — a human reads it and can scroll. The model
+           gets MAX_OUTPUT from tools/utils: it pays for every character, and a chatty command
+           can produce megabytes that are useless to it anyway. */
+        const bounded = capForModel(result);
+        Logger.info('TOOL_RESULT', { id: tc.id, name: tc.name, elapsed_ms: elapsedMs, ok, output: bounded.slice(0, 2000) });
+        // Both caps belong to the payload, not to the JSON envelope: chopping the envelope leaves
+        // invalid JSON, and the pane falls back to raw text instead of showing the output.
         const VIEW_LIMIT = 8000;
         const STDERR_LIMIT = 2000;
-        let shown = result;
+        let shown = bounded;
         if (shown.length > VIEW_LIMIT) {
             /* Trim a field only when that field is the long one: a big stderr must not brand a
                short stdout as truncated. And never split a surrogate pair — the tail would
@@ -207,7 +211,7 @@ class ToolExecutor {
                when an array is cut is a plain string sitting in a list of objects — harmless
                for rendering, but code reading fields off those items would trip on it. Cutting
                the stringified object stays the last resort. */
-            const ARRAY_CAP = 40;
+            const PANE_ARRAY_CAP = 40;
             const LONG_FIELDS = new Set(['stdout', 'text']);
             const trimDeep = (v, key) => {
                 if (typeof v === 'string') {
@@ -216,8 +220,8 @@ class ToolExecutor {
                     return v;
                 }
                 if (Array.isArray(v)) {
-                    const head = v.slice(0, ARRAY_CAP).map(x => trimDeep(x, key));
-                    if (v.length > ARRAY_CAP) head.push(`…[${v.length - ARRAY_CAP} more items]`);
+                    const head = v.slice(0, PANE_ARRAY_CAP).map(x => trimDeep(x, key));
+                    if (v.length > PANE_ARRAY_CAP) head.push(`…[${v.length - PANE_ARRAY_CAP} more items]`);
                     return head;
                 }
                 if (v && typeof v === 'object') {
@@ -242,7 +246,7 @@ class ToolExecutor {
             }
         }
         this._postToRun(run, { type: 'toolResult', id: tc.id, name: tc.name, ok, exitCode, output: shown });
-        return result;
+        return bounded;
     }
 
     // ─── Approval ────────────────────────────────────────────────────────────
