@@ -1430,11 +1430,12 @@
         writes.push(filename || rawTarget);
       } else if (kind === "search") {
         searches.push(rawTarget);
-      } else if (kind === "shell") {
-        /* Use verb (detected shell name) as identifier */
-        var proseEl = el.querySelector(".tl-prose");
-        var shVerb = proseEl ? proseEl.textContent.trim().split(/\s+/)[0] : "command";
-        shells.push(shVerb);
+      } else if (kind === "shell" && el.classList.contains("tl-wrap")) {
+        /* The program is what a reader recognises here — the verb already says what the row is,
+           so the chip must not repeat it: "Ran <npm>", not "Ran <Ran>". A card (read_terminal)
+           has no program of its own; it falls through to the verb bucket below. */
+        var prog = String(rawTarget || "").split(/\s+/)[0].split(/[\/\\]/).pop();
+        shells.push({ prog: prog, verb: getToolVerb(el) });
       } else if (kind === "agent") {
         agents.push(rawTarget);
       } else {
@@ -1468,19 +1469,24 @@
         parts.push("Searched \xd7" + searches.length);
       } else {
         var pat = searches[0];
-        parts.push("Searched " + (pat && pat.length <= 30 ? chip(pat) : ""));
+        parts.push(pat && pat.length <= 40 ? "Searched " + chip(pat) : "Searched");
       }
     }
 
     if (shells.length > 0) {
-      var uniq = [];
-      shells.forEach(function(v) { if (v && uniq.indexOf(v) < 0) uniq.push(v); });
+      /* Background jobs say "Started", foreground ones "Ran": use the row's own verb when the
+         group agrees on one, and fall back to "Ran" for a mixed run. */
+      var verbs = [];
+      shells.forEach(function(s) { if (s.verb && verbs.indexOf(s.verb) < 0) verbs.push(s.verb); });
+      var lead = verbs.length === 1 ? escHtml(verbs[0]) : "Ran";
+      var progs = [];
+      shells.forEach(function(s) { if (s.prog && progs.indexOf(s.prog) < 0) progs.push(s.prog); });
       if (shells.length === 1) {
-        parts.push("Ran " + chip(uniq[0] || "command"));
-      } else if (uniq.length === 1) {
-        parts.push("Ran " + chip(uniq[0]) + " \xd7" + shells.length);
+        parts.push(lead + " " + chip(progs[0] || "a command"));
+      } else if (progs.length === 1) {
+        parts.push(lead + " " + chip(progs[0]) + " \xd7" + shells.length);
       } else {
-        parts.push("Ran " + shells.length + " commands");
+        parts.push(lead + " " + shells.length + " commands");
       }
     }
 
@@ -1623,57 +1629,89 @@
   }
   /* Copilot-style verb + target extraction (e.g. "Read crates/core/src/lib.rs") */
   var TOOL_META = {
-    read_file:    { verb:"Read",         icon:"codicon-file",          kind:"read"   },
-    write_file:   { verb:"Edited",       icon:"codicon-edit",          kind:"write"  },
-    list_dir:     { verb:"Listed",       icon:"codicon-folder-opened", kind:"read"   },
-    grep_search:  { verb:"Searched",     icon:"codicon-search",        kind:"search" },
-    run_shell:    { verb:"Ran",          icon:"codicon-terminal",      kind:"shell"  },
-    read_terminal:{ verb:"Read terminal", icon:"codicon-terminal-view-icon", kind:"shell"  },
-    update_plan:  { verb:"Updated plan", icon:"codicon-checklist",     kind:"plan"   },
-    spawn_agent:  { verb:"Sub-agent",    icon:"codicon-robot",         kind:"agent"  }
+    read_file:        { verb:"Read",               icon:"codicon-file",          kind:"read"   },
+    write_file:       { verb:"Edited",             icon:"codicon-edit",          kind:"write"  },
+    str_replace_in_file: { verb:"Replaced",        icon:"codicon-edit",          kind:"write"  },
+    apply_patch:      { verb:"Patched",            icon:"codicon-diff",          kind:"write"  },
+    list_dir:         { verb:"Listed",             icon:"codicon-folder-opened", kind:"read"   },
+    find_files:       { verb:"Found",              icon:"codicon-files",         kind:"read"   },
+    grep_search:      { verb:"Searched",           icon:"codicon-search",        kind:"search" },
+    web_search:       { verb:"Searched web",       icon:"codicon-globe",         kind:"search" },
+    web_fetch:        { verb:"Fetched",            icon:"codicon-cloud-download",kind:"read"   },
+    fetch_top:        { verb:"Fetched top",        icon:"codicon-cloud-download",kind:"read"   },
+    run_shell:        { verb:"Ran",                icon:"codicon-terminal",      kind:"shell"  },
+    run_shell_bg:     { verb:"Started",            icon:"codicon-terminal",      kind:"shell"  },
+    read_terminal:    { verb:"Read",               icon:"codicon-terminal-view-icon", kind:"shell" },
+    update_plan:      { verb:"Updated plan",       icon:"codicon-checklist",     kind:"plan"   },
+    save_plan:        { verb:"Saved plan",         icon:"codicon-save",          kind:"plan"   },
+    spawn_agent:      { verb:"Spawned",            icon:"codicon-robot",         kind:"agent"  },
+    skill_invoke:     { verb:"Invoked",            icon:"codicon-play",          kind:"other"  },
+    skill_create:     { verb:"Created",            icon:"codicon-add",           kind:"other"  },
+    revert_last_turn: { verb:"Reverted",           icon:"codicon-discard",       kind:"write"  },
+    get_diagnostics:  { verb:"Checked diagnostics",icon:"codicon-warning",       kind:"read"   },
+    get_editor_context: { verb:"Read editor",      icon:"codicon-editor",        kind:"read"   },
+    git_status:       { verb:"Checked status",     icon:"codicon-source-control",kind:"read"   },
+    git_diff:         { verb:"Diffed",             icon:"codicon-diff",          kind:"read"   },
+    git_log:          { verb:"Read log",           icon:"codicon-history",       kind:"read"   },
+    diff_files:       { verb:"Compared",           icon:"codicon-diff",          kind:"read"   },
+    find_references:  { verb:"Found refs",         icon:"codicon-references",    kind:"read"   },
+    go_to_definition: { verb:"Jumped",             icon:"codicon-go-to-file",    kind:"read"   },
+    memory_read:      { verb:"Read memory",        icon:"codicon-book",          kind:"read"   },
+    memory_write:     { verb:"Wrote memory",       icon:"codicon-book",          kind:"write"  },
+    watch:            { verb:"Watched",            icon:"codicon-eye",           kind:"other"  },
+    yield_turn:       { verb:"Yielded",            icon:"codicon-debug-pause",   kind:"other"  }
   };
-  /* Detect the program/shell being invoked so we can show "powershell" / "python" / "bash"
-     as the verb (mirrors GH Copilot's "Ran terminal command: powershell" style). */
-  function detectShell(cmd){
-    var s = String(cmd||"").trim();
-    if (!s) return "shell";
-    /* strip leading "& " or env assignments */
-    s = s.replace(/^&\s+/, "").replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+/, "");
-    /* strip leading "cd dir &&" chains so "cd analysis && python foo.py" → "python foo.py" */
-    s = s.replace(/^(?:cd\s+\S+\s*&&\s*)+/i, "");
-    /* A quoted program with a space in its path ("C:\Program Files\…\pwsh.exe") must be taken
-       as a whole, otherwise the first space splits it and the basename becomes "program". */
-    var first;
-    if (/^['"]/.test(s)) {
-      var q = s.charAt(0);
-      var end = s.indexOf(q, 1);
-      first = end > 0 ? s.slice(1, end) : s.split(/\s+/)[0];
-    } else {
-      first = s.split(/\s+/)[0] || "";
-    }
-    /* trim quotes & path */
-    first = first.replace(/^['\"]+|['\"]+$/g, "");
-    var base = first.split(/[\\\/]/).pop().toLowerCase();
-    base = base.replace(/\.(exe|cmd|bat|ps1|sh|py|js|mjs|cjs|rb|pl)$/, "");
-    if (!base) return "shell";
-    if (base === "pwsh" || base === "powershell") return "powershell";
-    if (base === "sh" || base === "bash" || base === "zsh" || base === "fish") return base;
-    return base;
-  }
-  /* Tool args arrive as a JSON string; the row needs them once, so every helper accepts either
+  /* Args arrive as a JSON string; the row needs them once, so every helper accepts either
      form and the caller parses a single time. */
   function parseArgs(a){
     if (a && typeof a === "object") return a;
     try { return JSON.parse(a || "{}") || {}; } catch(e){ return {}; }
   }
-  function toolMeta(name, argStr){
-    var meta = TOOL_META[name] || { verb:name, icon:"codicon-tools", kind:"other" };
-    if (name === "run_shell"){
-      var o = parseArgs(argStr);
-      var sh = detectShell(o && (o.command || o.cmd));
-      return { verb: sh, icon: meta.icon, kind: meta.kind, shell: sh };
+  /* The row starts with a short verb; tools without an entry fall back to their own name. */
+  function toolMeta(name){
+    return TOOL_META[name] || { verb:name, icon:"codicon-tools", kind:"other" };
+  }
+  /* The argument that names the target differs per tool: a path for files, a query for a search,
+     a URL for a fetch, a symbol for a jump. One chain, so the row and the detail header cannot
+     drift apart when a tool is added. */
+  function toolTgt(o){
+    var v = o.path || o.file || o.query || o.pattern || o.command ||
+            o.url || o.name || o.symbol || o.path_a || o.title || o.section || o.reason || "";
+    return String(v);
+  }
+  /* Targets that need more than the generic chain: a file pair, a symbol with its file, or the
+     patched path (with a count when the patch touched several files). Returns null when the
+     generic chain applies. Both renderers read this one place, so they cannot drift. */
+  function toolTgtParts(name, o){
+    if (name === "diff_files"){
+      var a = String(o.path_a || ""), b = String(o.path_b || "");
+      var pair = a && b ? a + " \u2194 " + b : (a || b);
+      return pair ? [{ t: pair, code: true }] : null;
     }
-    return meta;
+    if (name === "find_references" || name === "go_to_definition"){
+      var sym = String(o.symbol || ""), at = String(o.path || "");
+      if (!sym && !at) return null;
+      var parts = [{ t: sym || at, code: true }];
+      if (sym && at) parts.push({ t: " in ", code: false }, { t: at, code: true });
+      return parts;
+    }
+    if (name === "apply_patch"){
+      /* A "+++ " line inside a hunk is content, not a header: count it only when it follows a
+         "--- " line. A deletion writes "+++ /dev/null", so the old path is the real target. */
+      var lines = String(o.patch || "").split(/\r?\n/), files = [];
+      for (var i = 1; i < lines.length; i++) {
+        if (lines[i].indexOf("+++ ") !== 0 || lines[i - 1].indexOf("--- ") !== 0) continue;
+        var plus = lines[i].slice(4).replace(/^b\//, "").trim();
+        var minus = lines[i - 1].slice(4).replace(/^a\//, "").trim();
+        var path = plus && plus !== "/dev/null" ? plus : minus;
+        if (path && path !== "/dev/null" && files.indexOf(path) < 0) files.push(path);
+      }
+      if (!files.length) return null;
+      var out = [{ t: files[0], code: true }];
+      if (files.length > 1) out.push({ t: " +" + (files.length - 1), code: false });
+      return out;
+    }
+    return null;
   }
   function toolTarget(name, argStr){
     var o = parseArgs(argStr);
@@ -1686,9 +1724,10 @@
     if (name === "write_file") return o.path || o.file || "";
     if (name === "list_dir") return o.path || o.dir || ".";
     if (name === "grep_search") return (o.pattern || o.query || "") + (o.path ? "  in " + o.path : "");
-    if (name === "run_shell") {
+    if (name === "run_shell" || name === "run_shell_bg") {
       /* No slice: this feeds the row title and the detail header, both of which wrap or
-         ellipsise on their own. */
+         ellipsise on their own. A leading "cd … &&" is dropped from the title; the pane below
+         keeps the full command, which is what actually ran. */
       return String(o.command || o.cmd || "").replace(/^(?:cd\s+\S+\s*&&\s*)+/i, "").trim();
     }
     if (name === "read_terminal"){
@@ -1697,18 +1736,21 @@
       return tn + ln;
     }
     if (name === "update_plan"){
-      var p = (o.steps && o.steps.length) ? o.steps : ((o.plan && o.plan.length) ? o.plan : []);
+      var p = (o.plan && o.plan.length) ? o.plan : [];
       return p.length ? (p.length + " step" + (p.length>1?"s":"")) : "";
     }
     if (name === "spawn_agent") return o.description || (o.prompt && String(o.prompt).slice(0, 80)) || "";
-    var v = o.path || o.file || o.query || o.pattern || o.command || ""; return String(v);
+    if (name === "watch") return String(o.description || (o.condition && o.condition.kind) || "");
+    var special = toolTgtParts(name, o);
+    if (special) return special.map(function(x){ return x.t; }).join("");
+    return toolTgt(o);
   }
 
   /* Build an HTML prose sentence for a tool call (safe — all values go through escHtml/code). */
-  function toolProseHtml(name, argStr, meta){
+  function toolProseHtml(name, argStr){
     var o = parseArgs(argStr);
     function code(s){ return "<code>" + escHtml(String(s||" ")) + "</code>"; }
-    var verb = escHtml(meta.verb);
+    var verb = escHtml(toolMeta(name).verb);
     if (name === "read_file"){
       var p = o.path || o.file || ""; if (!p) return verb;
       var loc = (o.start_line || o.end_line) ? ", lines " + (o.start_line||1) + " to " + (o.end_line||"end") : "";
@@ -1721,24 +1763,35 @@
       var inPath = o.path || o.dir || "";
       return verb + " for " + code(pat) + (inPath ? " in " + code(inPath) : "");
     }
-    if (name === "run_shell"){
+    if (name === "run_shell" || name === "run_shell_bg"){
       var cmd = String(o.command || o.cmd || "").replace(/^(?:cd\s+\S+\s*&&\s*)+/i, "").trim();
       /* No slice here: .tl-prose has text-overflow:ellipsis, so the cut happens at whatever
          width the row actually has. The full command lives in the title and in the detail pane.
-         The verb is the program name detected from the command itself, so printing both would
-         repeat the first word ("node node --check …"); keep it once. */
-      var sh = String(meta.verb || "");
-      var dup = sh && cmd.toLowerCase().startsWith(sh.toLowerCase()) &&
-                (cmd.length === sh.length || /[\s\\\/]/.test(cmd.charAt(sh.length)));
-      /* Keep a leading word either way: the program name when it differs, "shell" when the
-         command already starts with the program, so a row never begins mid-sentence. */
-      return (dup ? "shell " : verb + " ") + code(cmd);
+         A leading "cd … &&" is dropped from the row but kept in the pane, which shows what ran. */
+      return verb + " " + code(cmd);
+    }
+    if (name === "read_terminal"){
+      var tn = o.terminal ? String(o.terminal) : "active terminal";
+      var ln = o.lastN ? ", last " + o.lastN : "";
+      return verb + " " + code(tn + ln);
+    }
+    if (name === "update_plan"){
+      var steps = (o.plan && o.plan.length) ? o.plan : [];
+      return verb + (steps.length ? " " + code(steps.length + " step" + (steps.length > 1 ? "s" : "")) : "");
     }
     if (name === "spawn_agent"){
       var lbl = String(o.description || (o.prompt && String(o.prompt).slice(0,60)) || "");
-      return verb + ": " + code(lbl || "task");
+      return verb + (lbl ? " " + code(lbl) : "");
     }
-    var tgt = String(o.path || o.file || o.query || o.pattern || o.command || "");
+    if (name === "watch"){
+      var watchLbl = String(o.description || (o.condition && o.condition.kind) || "");
+      return verb + (watchLbl ? " " + code(watchLbl) : "");
+    }
+    var special = toolTgtParts(name, o);
+    if (special){
+      return verb + " " + special.map(function(x){ return x.code ? code(x.t) : escHtml(x.t); }).join("");
+    }
+    var tgt = toolTgt(o);
     return verb + (tgt ? " " + code(tgt) : "");
   }
 
@@ -1750,11 +1803,11 @@
     wrap.className = "tl-wrap";
     var d = document.createElement("div");
     var argsObj = parseArgs(args);
-    var meta = toolMeta(name, argsObj);
+    var meta = toolMeta(name);
     d.className = "tl run k-" + meta.kind;
     d.innerHTML =
       "<i class=\"ico codicon " + escHtml(meta.icon) + "\"></i>" +
-      "<span class=\"tl-prose\">" + toolProseHtml(name, argsObj, meta) + "</span>" +
+      "<span class=\"tl-prose\">" + toolProseHtml(name, argsObj) + "</span>" +
       "<span class=\"tl-res\"></span>" +
       "<span class=\"tl-exp codicon codicon-chevron-right\" title=\"Expand\"></span>";
     var detail = document.createElement("div");
@@ -1764,7 +1817,7 @@
        opens to it. Rows without a target stay inert until a result gives them a body. */
     var cmdPre = document.createElement("pre");
     cmdPre.className = "tl-cmd";
-    if (name === "run_shell"){
+    if (name === "run_shell" || name === "run_shell_bg"){
       /* The pane shows what actually runs, so a leading "cd … &&" stays here — only the row
          title drops it. Any trimming in this pane would hide the command the user is auditing. */
       cmdPre.textContent = "> " + String(argsObj.command || argsObj.cmd || "");
@@ -1799,7 +1852,7 @@
     var holder = curBubble.querySelector(".flow");
     var d = document.createElement("div");
     var argsObj = parseArgs(args);
-    var meta = toolMeta(name, argsObj);
+    var meta = toolMeta(name);
     d.className = "tool run k-" + meta.kind;
     var target = toolTarget(name, argsObj);
     var statusTxt = opts.approval ? "Awaiting approval" : "…";
@@ -3102,9 +3155,9 @@
       }
       ascroll();
     } else if (m.type === "toolStart"){
-      /* Shell, web-search and sub-agent calls get an expandable card so the
-         user can click to see the full output. Everything else stays as a
-         lightweight prose line (GH Copilot convention). */
+      /* read_terminal renders as an expandable card, so polling the same terminal reuses one
+         card instead of flooding the feed. Everything else stays a lightweight prose line
+         (GH Copilot convention). */
       var _cardTools = { read_terminal:1 };
       if (_cardTools[m.name]) {
         if (m.name === 'read_terminal') {
@@ -3146,7 +3199,7 @@
           _existLine.name = m.name;
           _existLine.args = m.args;
           var _args162 = parseArgs(m.args);
-          var _meta162 = toolMeta(m.name, _args162);
+          var _meta162 = toolMeta(m.name);
           var _cls162 = (_existLine.root.className || "").split(/\s+/)
             .filter(function(c){ return c && !/^k-/.test(c); });
           _cls162.push("k-" + _meta162.kind);
@@ -3154,7 +3207,7 @@
           var _ico162 = _existLine.root.querySelector(".ico");
           if (_ico162) _ico162.className = "ico codicon " + _meta162.icon;
           var _prose162 = _existLine.root.querySelector(".tl-prose");
-          if (_prose162) _prose162.innerHTML = toolProseHtml(m.name, _args162, _meta162);
+          if (_prose162) _prose162.innerHTML = toolProseHtml(m.name, _args162);
         } else {
           addToolLine(m.id, m.name, m.args);
         }
@@ -3164,7 +3217,7 @@
       var holder = curBubble.querySelector(".flow");
       var d = document.createElement("div");
       var _args2 = parseArgs(m.args);
-      var meta2 = toolMeta(m.name, _args2);
+      var meta2 = toolMeta(m.name);
       d.className = "tool k-" + meta2.kind + " " + (m.decision ? "ok" : "err");
       var tgt2 = toolTarget(m.name, _args2);
       var label = m.decision ? ("auto-allow · " + m.mode) : ("auto-deny · " + m.mode);
