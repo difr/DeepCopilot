@@ -175,8 +175,11 @@ test('root scan skips ignored files and hints about include_ignored', async () =
     // findstr / grep have no .gitignore support, so the skip only applies to
     // ignore-aware engines — this assertion is meaningful with ripgrep only.
     if (!rgPath()) return;
-    await withIgnoredProbe('token_ignored_gamma', async () => {
-        const out = await toolGrepSearch({ pattern: 'token_ignored_gamma' });
+    /* Built at runtime on purpose: a literal token in this file would be found by the very scan
+       under test, and the assertion would fail on its own source. */
+    const token = ['token', 'ignored', 'gamma'].join('_');
+    await withIgnoredProbe(token, async () => {
+        const out = await toolGrepSearch({ pattern: token });
         assert.ok(out.startsWith('(no matches)'), `expected skip of ignored dir, got: ${out}`);
         assert.ok(out.includes('include_ignored'), `expected include_ignored hint, got: ${out}`);
     });
