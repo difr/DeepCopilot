@@ -907,16 +907,16 @@ class ChatViewProvider {
                 // the one that survives between turns.
                 if (run) run.lastRequestMessages = null;
                 this._lastRequestBySession.delete(sid);
+                // The reported prompt size describes a history that no longer exists. Reset it
+                // before the record is written: append() persists the whole record, so a reset
+                // afterwards would live only in memory and the next window would quote the
+                // pre-compaction fact in the footer ring.
+                this._store.notePromptTokens(sid, 0, 0);
                 // Persist the compacted state — no userText / asstText so
                 // append() only updates apiMessages.
                 try {
                     await this._store.append(sid, '', '', '', null, res.messages);
                 } catch (_e) { /* persistence best-effort */ }
-                // The reported prompt size describes a history that no longer
-                // exists. Without this the panel redraw (sessionLoaded) makes the
-                // webview re-ask getCtxUsage, which then quotes the pre-compaction
-                // fact next to a freshly measured breakdown.
-                this._store.notePromptTokens(sid, 0, 0);
                 const detail = this._ctxDetail(0, provider, model, res.messages);
                 // Manual compaction had no log line of its own: the only trace was
                 // PERSIST_TRIM from append(), which describes the panel and the api
@@ -959,18 +959,9 @@ class ChatViewProvider {
                     title: tf(replaced ? 'noticeCompactedTitle' : 'noticeTrimmedTitle', { range }),
                     body:  t(replaced ? 'noticeCompactedBody' : 'noticeTrimmedBody'),
                 });
-                // Issue #142 P3-3: broadcast fresh ctxUsage so the footer ring
-                // and popup reflect the compacted count immediately.
-                try {
-                    const window = modelCfg.contextWindow || 65536;
-                    this._post({
-                        type: 'ctxUsage',
-                        window,
-                        tokens: detail.estTok,
-                        source: 'estimate',
-                        detail,
-                    });
-                } catch { /* never fail compaction over a UI broadcast */ }
+                // Same path the ring's own refresh uses, and it runs after the record is written:
+                // the footer, the popup and a reloaded window then all read one set of numbers.
+                try { this._pushCtxUsage(); } catch { /* never fail compaction over a UI broadcast */ }
             } else {
                 Logger.info('COMPACT', {
                     trigger    : 'manual',
@@ -1011,6 +1002,13 @@ class ChatViewProvider {
         const factTok = (rec && Number(rec.lastPromptTokens)) || 0;
         const detail = this._ctxDetail(factTok, provider, model, msgs);
         const tokens = factTok > 0 ? factTok : detail.estTok;
+        Logger.info('CTX_PUSH', {
+            source: factTok > 0 ? 'fact' : 'estimate',
+            tokens,
+            window,
+            fact: factTok,
+            msgs: Array.isArray(msgs) ? msgs.length : 0,
+        });
         this._post({
             type: 'ctxUsage',
             window, tokens,
