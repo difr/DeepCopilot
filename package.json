@@ -416,7 +416,7 @@
     "publish": "npm run build && vsce publish",
     "vscode:prepublish": "npm run build",
     "lint": "eslint src/ media/",
-    "test": "node scripts/test-orphan-toolcalls.js"
+    "test": "node scripts/test-all.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.98.0",

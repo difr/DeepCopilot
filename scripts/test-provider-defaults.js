@@ -63,12 +63,12 @@ test('resolveModel maps empty / foreign / retired overrides to the provider defa
     assert.strictEqual(resolveModel('deepseek', 'deepseek-flash'), 'deepseek-flash');
 });
 
-test('flash carries 1M/384K/vision, pro stays non-vision', () => {
+test('flash carries 1M/80K/vision, pro stays non-vision', () => {
     const p = getProvider('deepseek');
     const flash = p.models.find(m => m.id === 'deepseek-flash');
     const pro = p.models.find(m => m.id === 'deepseek-v4-pro');
     assert.strictEqual(flash.contextWindow, 1000000);
-    assert.strictEqual(flash.maxOutputTokens, 384000);
+    assert.strictEqual(flash.maxOutputTokens, 80000);
     assert.strictEqual(flash.capabilities.vision, true);
     assert.strictEqual(pro.capabilities.vision, false);
     assert.strictEqual(pro.contextWindow, 1000000);
