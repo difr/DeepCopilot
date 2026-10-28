@@ -583,13 +583,29 @@ body.vscode-light .msgC pre.cb code .hk-deco{ color:#af00db }
 }
 .approval .ap-ft button:hover{ background:var(--vscode-button-hoverBackground,#0066b3) }
 .approval .ap-ft .ap-deny{
-  background:transparent; color:var(--vscode-foreground);
-  border-color:var(--vscode-panel-border,#454545);
+  /* Red on purpose: this is the button that stops the work, and it should not look like the
+     quiet alternative to the two that let it through. errorBorder rather than errorBackground:
+     the background is a pale tint in light themes, and white text disappears on it. */
+  background:var(--vscode-inputValidation-errorBorder,#c43112);
+  color:#fff;
+  border-color:var(--vscode-inputValidation-errorBorder,#c43112);
 }
-.approval .ap-ft .ap-deny:hover{ background:var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08)) }
+.approval .ap-ft .ap-deny:hover{
+  /* Repeated because .ap-ft button:hover sets a blue background and outbids the base rule. */
+  background:var(--vscode-inputValidation-errorBorder,#c43112);
+  filter:brightness(1.15);
+}
 .approval .ap-done{ font-size:11px; padding:2px 0; font-weight:700; margin-right:auto; text-transform:uppercase; color:var(--vscode-descriptionForeground) }
 .approval .ap-done.denied{ color:red }
 .approval .ap-done.allowed{ color:green }
+/* The auto-deny clock: quiet until it matters, and switchable off for this card only. */
+.approval .ap-tm{ display:flex; align-items:baseline; gap:8px; margin-top:4px }
+.approval .ap-tm-txt{ font-size:11px; color:var(--vscode-descriptionForeground) }
+.approval .ap-tm-hold{ font-size:11px; color:var(--vscode-descriptionForeground) }
+.approval .ap-keep{
+  color:var(--vscode-textLink-foreground); text-decoration:none; cursor:pointer;
+}
+.approval .ap-keep:hover{ text-decoration:underline; color:var(--vscode-textLink-activeForeground) }
 
 /* ── Message timestamp (action bar only) ── */
 .msgTime{

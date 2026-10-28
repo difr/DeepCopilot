@@ -14,7 +14,7 @@ const fs     = require('fs');
 const path   = require('path');
 
 const { Logger }       = require('../logger');
-const { t }            = require('../utils/strings');
+const { t, tf }        = require('../utils/strings');
 const { wsRoot, resolvePath } = require('../utils/paths');
 const { str, arr } = require('../utils/settings');
 const { runHooks }     = require('../hooks');
@@ -33,6 +33,7 @@ const {
     toolMemoryRead, toolMemoryWrite,
 } = require('../tools/exec');
 const { skillInvoke, skillCreate } = require('../tools/skill-tools');
+const { APPROVAL_TIMEOUT_MS } = require('../utils/approval-window');
 
 class ToolExecutor {
     // Read-only tools whose results can be cached until workspace changes.
@@ -61,6 +62,7 @@ class ToolExecutor {
            promise until the webview answers or the turn is aborted. */
         this._approvals   = new Map();
         this._approvalSeq = 0;
+        this._approvalTimeoutMs = APPROVAL_TIMEOUT_MS;
 
         // Lazy-init SubAgentRunner to avoid circular require at module load time.
         // Assigned on first use inside _handleSpawnAgent().
@@ -276,23 +278,29 @@ class ToolExecutor {
         });
     }
 
+    /* Resolves with the raw answer: false when declined or aborted, 'once' for a single run,
+       'session' when the user asked not to be asked again, 'timeout' when nobody answered. */
     async requestApproval(description, abortSignal) {
-        const answer = await this._approve({ title: t('approvalRequest').trim(), detail: description, abortSignal });
-        return answer !== false;
+        return this._approve({ title: t('approvalRequest').trim(), detail: description, abortSignal });
     }
 
     /* Posts a card and resolves with the answer: false when declined or aborted, 'once' for a
-       single run, 'session' when the user asked not to be asked again for this command. With
-       `scoped` false only Allow and Deny are offered — nothing to remember. */
+       single run, 'session' when the user asked not to be asked again for this command, and
+       'timeout' when the card expired unanswered. With `scoped` false only Allow and Deny are
+       offered — nothing to remember. */
     _approve({ title, detail, abortSignal, scoped = false }) {
         const id = 'ap' + (++this._approvalSeq);
         return new Promise((resolve) => {
             let settled = false;
+            let timer = null;
+            const stopTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
             const finish = (allow, scope) => {
                 if (settled) return;
                 settled = true;
+                stopTimer();
                 this._approvals.delete(id);
                 try { if (abortSignal) abortSignal.removeEventListener('abort', onAbort); } catch {}
+                if (allow === 'timeout') { resolve('timeout'); return; }
                 resolve(allow === true ? (scope === 'session' ? 'session' : 'once') : false);
             };
             const onAbort = () => {
@@ -301,19 +309,49 @@ class ToolExecutor {
                 this._post({ type: 'approvalCancel', id });
                 finish(false);
             };
-            this._approvals.set(id, finish);
+            /* Nobody answered. Retire the card first, so a late click cannot look like it worked,
+               then resolve with the distinct answer the caller turns into an honest message. */
+            const onTimeout = () => {
+                if (settled) return;
+                try { Logger.info('APPROVAL_TIMEOUT', { id, title }); } catch {}
+                this._post({ type: 'approvalTimeout', id, timeoutMs: this._approvalTimeoutMs });
+                finish('timeout');
+            };
+            /* "Keep waiting": the human is back and wants to decide without a clock on it. */
+            const hold = () => {
+                if (settled || !timer) return false;
+                stopTimer();
+                try { Logger.info('APPROVAL_HOLD', { id, title }); } catch {}
+                return true;
+            };
+            this._approvals.set(id, { finish, hold });
             if (abortSignal) {
                 if (abortSignal.aborted) { finish(false); return; }
                 abortSignal.addEventListener('abort', onAbort, { once: true });
             }
-            this._post({ type: 'approvalRequest', id, title, detail, scoped: scoped === true });
+            timer = setTimeout(onTimeout, this._approvalTimeoutMs);
+            this._post({
+                type: 'approvalRequest', id, title, detail,
+                scoped: scoped === true, timeoutMs: this._approvalTimeoutMs,
+            });
         });
     }
 
+    holdApproval(id) {
+        const entry = this._approvals.get(id);
+        return entry ? entry.hold() : false;
+    }
+
+    /* The denial text names the window, and the number comes from the same place the deadline
+       does, so a changed deadline cannot leave a stale "30 s" in front of the model. */
+    _timeoutMessage(key) {
+        return tf(key, { s: Math.round(this._approvalTimeoutMs / 1000) });
+    }
+
     answerApproval(id, allow, scope) {
-        const finish = this._approvals.get(id);
-        if (!finish) return false;
-        finish(allow === true, scope);
+        const entry = this._approvals.get(id);
+        if (!entry) return false;
+        entry.finish(allow === true, scope);
         return true;
     }
 
@@ -514,7 +552,9 @@ class ToolExecutor {
                 : name === 'apply_patch'
                     ? `${t('writeFileLabel')}(patch)`
                     : `${t('writeFileLabel')}${args.path} (str_replace)`;
-            if (!await this.requestApproval(desc, abortSignal)) return t('deniedByUser');
+            const answer = await this.requestApproval(desc, abortSignal);
+            if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
+            if (!answer) return t('deniedByUser');
             approvalNote = 'once';
         }
 
@@ -523,7 +563,9 @@ class ToolExecutor {
            one command and let the two answers disagree. */
         if (name === 'run_shell' && approvalMode === 'manual' && !skipApproval &&
             !require('../tools/shell').isDangerous(String(args.command || ''))) {
-            if (!await this.requestApproval(`${t('runCmdLabel')}${args.command}`, abortSignal)) return t('deniedByUser');
+            const answer = await this.requestApproval(`${t('runCmdLabel')}${args.command}`, abortSignal);
+            if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
+            if (!answer) return t('deniedByUser');
             approvalNote = 'once';
         }
 
@@ -531,7 +573,9 @@ class ToolExecutor {
         // Always confirm with the user unless explicitly auto-approved.
         if (name === 'skill_create' && approvalMode === 'manual' && !skipApproval) {
             const desc = `${t('createSkillLabel')}"${args && args.name || '?'}" — ${args && args.description || ''}`;
-            if (!await this.requestApproval(desc, abortSignal)) return t('deniedByUser');
+            const answer = await this.requestApproval(desc, abortSignal);
+            if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
+            if (!answer) return t('deniedByUser');
             approvalNote = 'once';
         }
 

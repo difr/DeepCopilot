@@ -648,6 +648,10 @@ class ChatViewProvider {
             case 'approvalAnswer':
                 if (this._exec) this._exec.answerApproval(String(msg.id || ''), msg.allow === true, msg.scope);
                 break;
+            /* "Keep waiting": stop the auto-deny clock and leave the card open for a human. */
+            case 'approvalHold':
+                if (this._exec) this._exec.holdApproval(String(msg.id || ''));
+                break;
             case 'fileSearch': {
                 const q = String(msg.query || '').toLowerCase();
                 let files = [];

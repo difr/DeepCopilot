@@ -1045,12 +1045,17 @@
      pressed. The command is shown whole, in a wrapping block — this is the reason the modal was
      replaced: it cut long commands off. A dangerous command also offers "allow for session";
      a plain Allow applies to this run only. */
+  /* Live countdowns, so a session switch can stop them: the cards they belong to are removed with
+     the feed, and a ticker on a detached node would keep running until it reached zero. */
+  var _approvalTickers = [];
+
   function renderApprovalCard(m){
     if (es) es.style.display = "none";
     var d = document.createElement("div");
     d.className = "approval";
     d.dataset.id = m.id || "";
     var scoped = m.scoped === true;
+    var waitMs = Number(m.timeoutMs) > 0 ? Number(m.timeoutMs) : 30000;
     d.innerHTML =
       "<div class=\"ap-hd\">" + escHtml(m.title || "Confirmation needed") + "</div>" +
       "<pre class=\"ap-detail\"></pre>" +
@@ -1058,10 +1063,43 @@
         "<button class=\"ap-allow\" type=\"button\">Allow once</button>" +
         (scoped ? "<button class=\"ap-session\" type=\"button\">Allow for session</button>" : "") +
         "<button class=\"ap-deny\" type=\"button\">Deny</button>" +
+      "</div>" +
+      "<div class=\"ap-tm\">" +
+        "<span class=\"ap-tm-txt\"></span>" +
+        "<span class=\"ap-tm-hold\">(<a class=\"ap-keep\" href=\"#\">keep waiting</a>)</span>" +
       "</div>";
     d.querySelector(".ap-detail").textContent = String(m.detail || "");
     var ft = d.querySelector(".ap-ft");
+    var tm = d.querySelector(".ap-tm");
+    var txt = d.querySelector(".ap-tm-txt");
+    var left = Math.max(1, Math.round(waitMs / 1000));
+    d._waitSec = left;
+    txt.textContent = "auto-denies in " + left + " s";
+    /* A local clock for the human only. The extension owns the real deadline, so a drifting
+       countdown cannot keep a dead card alive or kill a live one. */
+    var tick = setInterval(function(){
+      left--;
+      if (left <= 0) {
+        clearInterval(tick);
+        var at = _approvalTickers.indexOf(tick);
+        if (at >= 0) _approvalTickers.splice(at, 1);
+        tick = null;
+        txt.textContent = "denying…";
+        return;
+      }
+      txt.textContent = "auto-denies in " + left + " s";
+    }, 1000);
+    d._stopClock = function(){
+      if (!tick) return;
+      clearInterval(tick);
+      var at = _approvalTickers.indexOf(tick);
+      if (at >= 0) _approvalTickers.splice(at, 1);
+      tick = null;
+    };
+    _approvalTickers.push(tick);
     function answer(allow, scope, label){
+      d._stopClock();
+      if (tm) tm.style.display = "none";
       vscode.postMessage({ type: "approvalAnswer", id: m.id, allow: allow, scope: scope });
       ft.innerHTML = "<span class=\"ap-done " + (allow ? "allowed" : "denied") + "\">" + label + "</span>";
     }
@@ -1069,6 +1107,13 @@
     var sess = d.querySelector(".ap-session");
     if (sess) sess.addEventListener("click", function(){ answer(true, "session", "Allowed for session"); });
     d.querySelector(".ap-deny").addEventListener("click", function(){ answer(false, "", "Denied"); });
+    /* Stop the clock but keep the card: the human came back and will answer himself. */
+    d.querySelector(".ap-keep").addEventListener("click", function(e){
+      if (e) e.preventDefault();
+      d._stopClock();
+      vscode.postMessage({ type: "approvalHold", id: m.id });
+      tm.innerHTML = "<span class=\"ap-tm-txt\">no timeout</span>";
+    });
     /* Above the tool line that reported the call: the question comes first, the command it
        produced sits below it. */
     var host = ensureBubble();
@@ -2731,6 +2776,8 @@
        the sys-notice cards, so each session load stacked another copy of every
        compaction card on top of the ones already rendered. */
     var keep = [es, thk, jumpBtn];
+    for (var tk = 0; tk < _approvalTickers.length; tk++) clearInterval(_approvalTickers[tk]);
+    _approvalTickers = [];
     for (var k = msgs.children.length - 1; k >= 0; k--){
       var node = msgs.children[k];
       if (keep.indexOf(node) === -1) node.remove();
@@ -3524,8 +3571,23 @@
     } else if (m.type === "approvalCancel"){
       var card = msgs.querySelector(".approval[data-id=\"" + String(m.id || "").replace(/"/g, '') + "\"]");
       if (card) {
+        if (card._stopClock) card._stopClock();
         var ft = card.querySelector(".ap-ft");
         if (ft) ft.innerHTML = "<span class=\"ap-done denied\">Cancelled</span>";
+        var tm = card.querySelector(".ap-tm");
+        if (tm) tm.style.display = "none";
+      }
+    } else if (m.type === "approvalTimeout"){
+      /* The extension already answered "no" on the human's behalf; retire the buttons so a late
+         click cannot look like it worked. */
+      var tcard = msgs.querySelector(".approval[data-id=\"" + String(m.id || "").replace(/"/g, '') + "\"]");
+      if (tcard) {
+        if (tcard._stopClock) tcard._stopClock();
+        var secs = Math.round((Number(m.timeoutMs) || 0) / 1000) || tcard._waitSec;
+        var tft = tcard.querySelector(".ap-ft");
+        if (tft) tft.innerHTML = "<span class=\"ap-done denied\">Denied — no answer in " + secs + " s</span>";
+        var ttm = tcard.querySelector(".ap-tm");
+        if (ttm) ttm.style.display = "none";
       }
     } else if (m.type === "contextRefError"){
       var errPath = '#' + m.refType + (m.value ? ':' + m.value : '');

@@ -14,7 +14,8 @@
 
 const vscode = require('vscode');
 
-const { t }                                              = require('../utils/strings');
+const { t, tf }                                          = require('../utils/strings');
+const { APPROVAL_TIMEOUT_S }                             = require('../utils/approval-window');
 const { Logger }                                         = require('../logger');
 const { str, arr }                                       = require('../utils/settings');
 const { isDangerous, confirmDangerous, _normCmd,
@@ -65,9 +66,15 @@ async function toolRunShellBg(args, ctx = {}) {
             try { Logger.info('BG_SHELL_DANGER_AUTO_APPROVE', { reason: 'autoApproveTools', command }); } catch {}
             _dangerCmdApprovals.add(cacheKey);
         } else if (!_dangerCmdApprovals.has(cacheKey)) {
-            const allowed = await confirmDangerous(command, ctx.abortSignal);
-            if (!allowed) return JSON.stringify({ error: 'blocked', hint: `${t('dangerBlocked')}\n\nCommand: ${command}` });
-            _dangerCmdApprovals.add(cacheKey);
+            /* Same gate as run_shell: the chat card when there is a webview behind the call, the
+               modal only as a fallback. The modal cannot expire, so a dangerous background
+               command used to park the turn with no way out except clicking. */
+            const answer = typeof ctx.approveDangerous === 'function'
+                ? await ctx.approveDangerous(command, ctx.abortSignal)
+                : (await confirmDangerous(command, ctx.abortSignal) ? 'session' : false);
+            if (answer === 'timeout') return JSON.stringify({ error: 'blocked', hint: `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}` });
+            if (!answer) return JSON.stringify({ error: 'blocked', hint: `${t('dangerBlocked')}\n\nCommand: ${command}` });
+            if (answer === 'session') _dangerCmdApprovals.add(cacheKey);
         }
     }
 

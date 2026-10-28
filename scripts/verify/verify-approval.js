@@ -19,6 +19,9 @@ function makeExec() {
     const ex = Object.create(ToolExecutor.prototype);
     ex._approvals = new Map();
     ex._approvalSeq = 0;
+    /* The real window is 30 s; the stand cannot wait that long and does not need to, since the
+       timer only decides when onTimeout runs. */
+    ex._approvalTimeoutMs = 25;
     ex.posted = [];
     ex._post = (m) => ex.posted.push(m);
     return ex;
@@ -65,7 +68,7 @@ function makeExec() {
     ok('requestApproval posts a card', ex.posted[0] && ex.posted[0].type === 'approvalRequest');
     ok('requestApproval keeps the description', ex.posted[0].detail === 'Write file: /tmp/x');
     ex.answerApproval(ex.posted[0].id, true);
-    ok('requestApproval resolves true', (await p) === true);
+    ok('requestApproval resolves once', (await p) === 'once');
 
     // Session scope
     ex = makeExec();
@@ -78,6 +81,43 @@ function makeExec() {
     ex = makeExec();
     p = ex.requestApproval('Write file: /tmp/x', undefined);
     ok('unscoped card is not flagged', ex.posted[0].scoped === false);
+    ex.answerApproval(ex.posted[0].id, true);
+
+    // Nobody answers: the card expires instead of parking the turn forever
+    ex = makeExec();
+    p = ex._approve({ title: 'T', detail: 'rm -rf build', scoped: true });
+    ok('the card carries the window', ex.posted[0].timeoutMs === 25);
+    ok('an unanswered card resolves timeout', (await p) === 'timeout');
+    ok('the timeout is posted to the webview',
+        ex.posted.some(m => m.type === 'approvalTimeout' && m.id === ex.posted[0].id));
+    ok('the entry is cleaned up on timeout', ex._approvals.size === 0);
+    ok('a late answer is ignored', ex.answerApproval(ex.posted[0].id, true) === false);
+
+    // Answering stops the clock
+    ex = makeExec();
+    p = ex._approve({ title: 'T', detail: 'x' });
+    ex.answerApproval(ex.posted[0].id, true);
+    ok('answer resolves once', (await p) === 'once');
+    await new Promise(r => setTimeout(r, 60));
+    ok('no timeout after an answer', !ex.posted.some(m => m.type === 'approvalTimeout'));
+
+    // "Keep waiting" stops the clock for this card only
+    ex = makeExec();
+    p = ex._approve({ title: 'T', detail: 'y' });
+    ok('holdApproval reports a hit', ex.holdApproval(ex.posted[0].id) === true);
+    await new Promise(r => setTimeout(r, 60));
+    ok('a held card has not timed out', ex._approvals.size === 1);
+    ok('a hold retires nothing',
+        !ex.posted.some(m => m.type === 'approvalCancel' || m.type === 'approvalTimeout'));
+    ex.answerApproval(ex.posted[0].id, false);
+    ok('a held card still answers', (await p) === false);
+    ok('holding a finished card is refused', ex.holdApproval(ex.posted[0].id) === false);
+
+    // The denial the model reads names the window it actually had
+    ex = makeExec();
+    ex._approvalTimeoutMs = 2000;
+    ok('the denial names the window', /within 2 s/.test(ex._timeoutMessage('deniedByTimeout')),
+        ex._timeoutMessage('deniedByTimeout'));
 
     console.log(fails ? `\n${fails} FAIL` : '\nno FAIL');
     process.exit(fails ? 1 : 0);

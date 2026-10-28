@@ -6,6 +6,7 @@ const vscode = require('vscode');
 
 const { wsRoot } = require('../utils/paths');
 const { t, tf }      = require('../utils/strings');
+const { APPROVAL_TIMEOUT_S } = require('../utils/approval-window');
 const { truncate } = require('./utils');
 const { Logger }   = require('../logger');
 const { str, arr } = require('../utils/settings');
@@ -88,6 +89,9 @@ function isDangerous(cmd) {
     return DANGEROUS_PATTERNS.some(re => re.test(cmd));
 }
 
+/* The fallback for callers with no webview behind them: a VS Code modal cannot be dismissed from
+   code, so it has no deadline — a timeout would leave the dialog on screen answering nobody. The
+   chat card, which can be retired, is what the executor uses whenever there is a chat to show. */
 async function confirmDangerous(cmd, abortSignal) {
     const dialog = vscode.window.showWarningMessage(
         `${t('dangerCmdTitle')}\n\n${cmd}`,
@@ -363,6 +367,7 @@ async function toolRunShell(args, ctx = {}) {
             const answer = typeof ctx.approveDangerous === 'function'
                 ? await ctx.approveDangerous(command, ctx.abortSignal)
                 : (await confirmDangerous(command, ctx.abortSignal) ? 'session' : false);
+            if (answer === 'timeout') return `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}`;
             if (!answer) return `${t('dangerBlocked')}\n\nCommand: ${command}`;
             /* 'once' means this run only: nothing is remembered, so the same command asks again
                next time. 'session' is the explicit "do not ask again" answer. */
