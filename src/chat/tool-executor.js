@@ -420,9 +420,18 @@ class ToolExecutor {
      * Idempotent: safe to call multiple times for the same path within a turn
      * (the latest `after` wins; `before` is preserved as the very first one).
      */
-    recordEditResult(run, name, args) {
+    recordEditResult(run, name, args, reportText) {
         if (!run || !run.pendingEdits) return;
-        const paths = this._collectEditPaths(name, args);
+        let paths = this._collectEditPaths(name, args);
+        /* One patch can apply to some paths and fail on others. The applied rows belong in the
+           panel; the rest changed nothing, so their snapshots must not survive as 0/0 rows. */
+        if (name === 'apply_patch' && reportText) {
+            const okPaths = new Set([...String(reportText).matchAll(/^\s*✓ (.+?): \d+ hunk/gm)].map(m => m[1].trim()));
+            if (okPaths.size) {
+                this._dropSnapshotRows(run, paths.filter(p => !okPaths.has(p)));
+                paths = paths.filter(p => okPaths.has(p));
+            }
+        }
         for (const rel of paths) {
             let abs;
             try { abs = resolvePath(rel); } catch { continue; }
@@ -445,6 +454,27 @@ class ToolExecutor {
             entry.updatedAt   = Date.now();
         }
         this._postToRun(run, { type: 'pendingEdits', items: this.serializePendingEdits(run) });
+    }
+
+    /* A row that never received a result is the snapshot of an attempt that changed nothing — the
+       phantom the panel used to show. A recorded deletion looks identical (`after` is null) but
+       describes something that really happened, so it stays. */
+    _dropSnapshotRows(run, refs) {
+        let changed = false;
+        for (const rel of refs) {
+            let abs;
+            try { abs = resolvePath(rel); } catch { continue; }
+            const entry = run.pendingEdits.get(abs);
+            if (entry && entry.after === null && !entry.isDelete && run.pendingEdits.delete(abs)) changed = true;
+        }
+        return changed;
+    }
+
+    /** A patch that applied nothing drops the snapshots it took, and nothing else. */
+    _dropPendingEdits(run, name, args) {
+        if (!run || !run.pendingEdits) return;
+        const changed = this._dropSnapshotRows(run, this._collectEditPaths(name, args));
+        if (changed) this._postToRun(run, { type: 'pendingEdits', items: this.serializePendingEdits(run) });
     }
 
     /** Trim the in-memory map down to the wire-safe shape for the webview. */
@@ -638,10 +668,18 @@ class ToolExecutor {
         }
 
         // Post-edit diagnostics
-        if (typeof result === 'string' && !result.startsWith('Error') &&
-            (name === 'write_file' || name === 'str_replace_in_file' || name === 'apply_patch')) {
+        const isWriteTool = name === 'write_file' || name === 'str_replace_in_file' || name === 'apply_patch';
+        const patchReport = name === 'apply_patch' ? String(result || '') : '';
+        /* A patch that applied nothing answers "file(s) failed", not "Error", so the panel used to
+           keep a row for a file nothing touched — including a phantom deletion for a path that
+           never existed. Drop those rows before anything else reads them. */
+        const patchAppliedNothing = name === 'apply_patch' && !/^\s*✓ /m.test(patchReport);
+        if (patchAppliedNothing) {
+            try { this._dropPendingEdits(run, name, args); } catch { /* panel only */ }
+        }
+        if (!patchAppliedNothing && typeof result === 'string' && !result.startsWith('Error') && isWriteTool) {
             // Update the pending-edits panel with the latest after-state.
-            try { this.recordEditResult(run, name, args); }
+            try { this.recordEditResult(run, name, args, patchReport); }
             catch (e) { Logger.info('PENDING_EDIT_RECORD_ERROR', { message: e.message }); }
 
             const cfg2 = vscode.workspace.getConfiguration('deepseekAgent');

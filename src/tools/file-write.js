@@ -283,6 +283,30 @@ async function toolApplyPatch(args) {
         let hasCRLF = false;
         let patchEncoding = 'utf8';
         const isNewFile = !fs.existsSync(absPath);
+        if (isNewFile) {
+            /* A patch that carries context expects a file that already exists; only a creation
+               (@@ -0,0 …) can start from nothing. Reporting "context mismatch" here sends the
+               caller hunting through a document that was never opened. */
+            const ctxLines = fileDiff.hunks.reduce(
+                (n, h) => n + h.lines.filter(l => l.op === ' ' || l.op === '-').length, 0);
+            if (ctxLines > 0) {
+                let hint = '';
+                try {
+                    const root = path.resolve(resolvePath('.'));
+                    const base = path.basename(absPath);
+                    const found = [];
+                    for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+                        if (!d.isDirectory() || d.name === 'node_modules' || d.name === '.git') continue;
+                        if (fs.existsSync(path.join(root, d.name, base))) found.push(`${d.name}/${base}`);
+                        if (found.length >= 3) break;
+                    }
+                    if (found.length) hint = ` Did you mean ${found.join(' or ')}?`;
+                } catch { /* the hint is best-effort */ }
+                report.push(`❌ ${relPath}: file not found — the patch expects ${ctxLines} line(s) of context, `
+                    + `but ${absPath} does not exist.${hint}`);
+                anyFailed = true; continue;
+            }
+        }
         if (!isNewFile) {
             try {
                 const { text, encoding } = readFileText(absPath);
