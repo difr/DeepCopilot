@@ -437,6 +437,13 @@ test('format shows publication date and authority when the backend reports them'
     assert.ok(!/authority -1/.test(md));
 });
 
+test('format shows the site name when the backend reports one', () => {
+    const md = _formatResults('q', [
+        { title: 'A', url: 'https://a.com', snippet: 's', site: 'Example News', date: '2026-06-01T00:00:00+00:00' },
+    ]);
+    assert.ok(md.includes('Example News · published 2026-06-01'), md);
+});
+
 test('format trims a long summary so one search cannot flood the context', () => {
     const long = 'x'.repeat(3000);
     const md = _formatResults('q', [{ title: 'A', url: 'https://a.com', snippet: long }]);

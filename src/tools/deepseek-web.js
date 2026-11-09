@@ -4,9 +4,9 @@
 // change the shape of a model request and cannot disturb the prompt cache:
 //   POST {base}/v1/tools/search  { query, count, need_content, ori_question, ... }
 //   POST {base}/v1/tools/fetch   { url }
-// Documented at api-docs.deepseek.com/zh-cn/guides/search. Authenticated with the same key
-// the chat uses, billed per *successful* request (5 CNY per 1000, so 0.005 per call) and
-// rate limited to 5 QPS per account, separately for each endpoint.
+// Documented at api-docs.deepseek.com/guides/search. Authenticated with the same key the chat
+// uses and billed per *successful* request (5 CNY per 1000, so 0.005 per call). Limits are per
+// account and separate for each endpoint: 100 requests a second for Search, 25 for Fetch.
 'use strict';
 
 const https = require('https');
@@ -48,11 +48,12 @@ async function keyFrom(ctx) {
     try { return await secrets.get('deepseekAgent.apiKey'); } catch { return undefined; }
 }
 
-// The API allows 5 requests per second per account, separately for Search and Fetch. A turn
-// with several parallel web_search calls, or several sub-agents, would otherwise collect 429s —
-// and in "auto" mode a 429 quietly moves the search onto Bing. Starts are therefore spaced:
-// requests still overlap, but no more than five begin in any second.
-const MIN_START_GAP_MS = 200;
+// Search allows 100 requests a second and Fetch 25, per account and counted separately; Fetch
+// also limits each domain. One queue spaced at 20 a second sits a fifth below the Fetch ceiling,
+// which leaves room for timer jitter and for the per-domain limit on top of it — and a turn with
+// several parallel web_search calls, or several sub-agents, does not collect 429s, which in "auto"
+// mode would quietly move the search onto Bing.
+const MIN_START_GAP_MS = 50;
 let _startChain = Promise.resolve();
 let _lastStart = 0;
 
@@ -133,6 +134,7 @@ async function search({ query, apiKey, baseUrl, max = 5, oriQuestion, abortSigna
         .map(r => ({
             title:     String(r.title || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
             url:       r.url,
+            site:      String(r.site_name || '').trim() || null,
             snippet:   String(r.summary || r.snippet || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
             date:      r.date || null,
             authority: Number.isFinite(r.authority) ? r.authority : -1,

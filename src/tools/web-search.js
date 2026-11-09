@@ -444,6 +444,7 @@ function _formatResults(query, results, lowConfidence) {
             // DeepSeek Search also reports a publication date and an authority grade. Showing
             // them lets the model weigh a two-year-old blog post against a current document.
             const meta = [];
+            if (r.site) meta.push(String(r.site));
             if (r.date) meta.push(`published ${String(r.date).slice(0, 10)}`);
             if (Number.isFinite(r.authority) && r.authority >= 0) meta.push(`authority ${r.authority}/4`);
             if (meta.length) lines.push(`_${meta.join(' · ')}_`);

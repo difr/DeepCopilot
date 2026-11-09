@@ -58,6 +58,7 @@ server.listen(0, '127.0.0.1', async () => {
         ok('title tags stripped', results[0].title === 'Good one', results[0].title);
         ok('date kept', results[0].date === '2026-06-01T00:00:00+00:00');
         ok('authority kept', results[0].authority === 3);
+        ok('site name kept', results[0].site === 'Ex', results[0].site);
         ok('score kept', results[0].score === 2.4);
         ok('missing authority defaults to -1', results[1].authority === -1);
 

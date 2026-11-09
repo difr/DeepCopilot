@@ -38,6 +38,9 @@ function validateUrl(rawUrl) {
     if (!['http:', 'https:'].includes(parsed.protocol))
         return { ok: false, reason: `Unsupported protocol ${parsed.protocol} — only http/https are allowed` };
 
+    if (String(rawUrl).length > 8192)
+        return { ok: false, reason: 'URL is longer than the 8192 characters the Fetch API accepts' };
+
     if (parsed.username || parsed.password)
         return { ok: false, reason: 'URLs with embedded credentials are not allowed' };
 

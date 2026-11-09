@@ -219,7 +219,7 @@ const TOOL_DEFS = [
             parameters: {
                 type: 'object',
                 properties: {
-                    query: { type: 'string', description: 'The search query. Be specific. Use natural language; do not include site: operators unless necessary.' },
+                    query: { type: 'string', description: 'The search query. Be specific. DeepSeek Search understands site:, -site:, "exact phrase", -term, lang:zh,en, after:2025 and before:2026-06-01; the free backends ignore them.' },
                     max_results: { type: 'integer', description: 'Maximum number of results to return (1–10, default 5).' },
                     deep_fetch: { type: 'integer', description: 'Also fetch full content of the top N ranked results (0–5, default 0 = snippets only). Use when you need detailed page content, not just snippets — one call instead of web_search + web_fetch per URL.' },
                 },
@@ -249,7 +249,7 @@ const TOOL_DEFS = [
             parameters: {
                 type: 'object',
                 properties: {
-                    query: { type: 'string', description: 'The search query. Be specific. Use natural language; do not include site: operators unless necessary.' },
+                    query: { type: 'string', description: 'The search query. Be specific. DeepSeek Search understands site:, -site:, "exact phrase", -term, lang:zh,en, after:2025 and before:2026-06-01; the free backends ignore them.' },
                     top: { type: 'integer', description: 'How many of the top results to fetch (1–5, default 3).' },
                 },
                 required: ['query'],
