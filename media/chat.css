@@ -191,19 +191,18 @@ body.drawer-open #session-backdrop{display:none!important}
     background:var(--vscode-panel-border);
     opacity:.65;pointer-events:none;
 }
-.tl-prose{display:inline-flex;align-items:baseline;gap:4px;max-width:min(600px, 60%);opacity:.68}
+.tl-prose{display:inline-flex;align-items:baseline;gap:4px;max-width:min(600px, 60%);white-space:nowrap;opacity:.68}
 .tl-prose code{display:inline-block;padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--vscode-editor-font-family,monospace);font-size:10px;background:var(--vscode-badge-background,rgba(90,93,94,.38));color:var(--vscode-badge-foreground,inherit);border-radius:3px}
 .tl-chip{display:inline-block;padding:0 4px;border-radius:3px;background:var(--vscode-badge-background,rgba(90,93,94,.38));color:var(--vscode-badge-foreground,inherit);font-size:10px;font-family:var(--vscode-editor-font-family,monospace);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;line-height:1.5;margin:0 1px}
 .tl .tl-res{flex-shrink:0;font-size:10px;opacity:.55;margin-left:4px}
-.tl.run .tl-res::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;background:#e8b86d;margin-right:4px;vertical-align:middle;animation:thpulse 1.4s ease-out infinite}
-/* Issue #162: completion indicator lives on the row itself, not just on .tl-stream,
-   so completed tool rows show the green dot even when the live preview path never ran
+.tl .tl-res::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.tl.run .tl-res::before{background:#e8b86d;animation:thpulse 1.4s ease-out infinite}
+/* Issue #162: the completion indicator lives on the row itself, not just on .tl-stream,
+   so completed tool rows show their dot even when the live preview path never ran
    (non-streaming providers, session replay, content-before-path field order, etc.).
-   Failures intentionally get no coloured dot — see the "Suppress red failed styling"
-   block near the end of this file: tool errors are kept neutral so they blend with
-   normal output instead of alarming the user. */
-.tl.ok  .tl-res::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;background:#7bc47f;margin-right:4px;vertical-align:middle}
-.tl.err .tl-res{color:var(--vscode-errorForeground);opacity:.9}
+   The geometry is shared above; the state rules only choose the colour. */
+.tl.ok  .tl-res::before{background:#7bc47f}
+.tl.err .tl-res::before{background:var(--vscode-errorForeground)}
 .tl .tl-exp{flex-shrink:0;font-size:10px;font-family:"codicon";opacity:0;transition:opacity .12s,transform .15s;width:12px;color:var(--vscode-descriptionForeground);margin-left:2px;pointer-events:none}
 .tl.has-detail{cursor:pointer}
 .tl.has-detail:hover{background:var(--vscode-list-hoverBackground,rgba(127,127,127,.06))}
@@ -229,7 +228,7 @@ body.drawer-open #session-backdrop{display:none!important}
 .tl-group.open .tl-summary .tl-chev{transform:rotate(180deg)}
 .tl-list{display:none;flex-direction:column;padding-left:8px;border-left:1px solid var(--vscode-panel-border);margin-left:6px}
 .tl-group.open .tl-list{display:flex;flex-direction:column;max-height:200px;overflow-y:auto}
-.err{color:var(--vscode-errorForeground);font-size:12px;padding:6px 10px;background:rgba(244,135,113,.08);border-radius:6px;border-left:3px solid var(--vscode-errorForeground);align-self:flex-start;width:100%;white-space:pre-wrap}
+.err:not(.tl){color:var(--vscode-errorForeground);font-size:12px;padding:6px 10px;background:rgba(244,135,113,.08);border-radius:6px;border-left:3px solid var(--vscode-errorForeground);align-self:flex-start;width:100%;white-space:pre-wrap}
 #left{grid-area:left;display:flex;flex-direction:column;border-right:1px solid var(--vscode-panel-border);overflow:hidden;min-width:0;background:var(--vscode-sideBar-background)}
 .pnl{display:flex;flex-direction:column;border-bottom:1px solid var(--vscode-panel-border);min-height:0;flex:1 1 0}
 .pnl.pnl-mini{flex:0 0 auto}
@@ -806,18 +805,6 @@ body.vscode-light .settings-test-result.ok{color:#267f26}
 .ft-ctx-pop-tip { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--vscode-widget-border, #3a3a3a); font-size: 11px; opacity: .85; }
 .ft-ctx-pop-tip code { background: var(--vscode-textCodeBlock-background, #1e1e1e); padding: 0 4px; border-radius: 3px; }
 
-/* ── Suppress red "failed" styling on tool cards / prose tool rows ──
-   User-requested: tool failures (e.g. skill_create failed, mkdir errors)
-   should not surface as alarming red blocks. We neutralise the icon /
-   status / border colours and the "failed" badge so failures blend with
-   normal tool output. The error text itself is still readable in the
-   expanded body. Top-level extension errors (`.err` standalone card,
-   chip-err in attachment list, settings test results) are intentionally
-   left untouched — those convey actionable problems the user must see. */
-.tool.err .h .ico { color: var(--vscode-descriptionForeground) !important; opacity: .7 !important; }
-.tl.err { background: transparent !important; border-left: none !important; border-radius: 2px !important; padding: 1px 2px !important; }
-.tl.err   .ico    { color: var(--vscode-descriptionForeground) !important; opacity: .7 !important; }
-.tl.err   .tl-res { color: var(--vscode-descriptionForeground) !important; opacity: .55 !important; }
 .tl-stream.done.err            { border-left-color: var(--vscode-panel-border) !important; }
 /* Failed streams: clear the "failed" badge entirely rather than claim "done" —
    we want failures to blend in, not to misrepresent themselves as successful. */
