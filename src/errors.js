@@ -8,7 +8,11 @@ function friendlyError(e) {
     const raw = (e && e.message) || String(e || '');
     let title = t('errTitle'), tip = raw, retryable = true;
 
-    if (code === 401 || code === 403) {
+    if (e && e.code === 'COMPACT_UNAVAILABLE') {
+        title = t('errCompactTitle');
+        tip = t('errCompactTip');
+        retryable = true;
+    } else if (code === 401 || code === 403) {
         title = t('errTitle401');
         tip = t('errTip401');
         retryable = false;

@@ -543,6 +543,22 @@ class AgentLoop {
                 const compactRes = (overByCount || overByTokens)
                     ? await autoCompactIfNeeded(run.messages, compactBudget, COMPACT_KEEP_TAIL, compactApiConfig(), _lastCtxTokens)
                     : { compacted: false };
+                // A summariser that failed leaves the history as it was: sending the request anyway
+                // would fail for the same reason, so the turn stops with the history intact. The
+                // other reason — nothing droppable in the head — is not fatal: the request still
+                // fits the window, so it goes out and the case is only recorded.
+                if (compactRes.reason === 'summary-unavailable' || compactRes.reason === 'no-config') {
+                    const err = new Error('compaction unavailable: ' + compactRes.reason);
+                    err.code = 'COMPACT_UNAVAILABLE';
+                    throw err;
+                }
+                if (compactRes.reason) {
+                    Logger.info('COMPACT', {
+                        trigger: 'auto', sid, iter,
+                        compacted: false, reason: compactRes.reason,
+                        msgs: run.messages.length,
+                    });
+                }
                 if (compactRes.compacted) {
                     // Issue #145: compaction may slice between an
                     // assistant{tool_calls} and its tool block. Drop any
@@ -1323,6 +1339,16 @@ class AgentLoop {
                     compactApiConfig(),
                     _lastCtxTokens
                 );
+                // The force-final reply still has to be produced, so a failed summary is not fatal
+                // here — but it must leave a trace, otherwise the only sign is a request that came
+                // out larger than the compaction was meant to make it.
+                if (compactRes.reason) {
+                    Logger.info('COMPACT', {
+                        trigger: 'force-final', sid, iter,
+                        compacted: false, reason: compactRes.reason,
+                        msgs: run.messages.length,
+                    });
+                }
                 const _srcMsgs  = compactRes.compacted ? compactRes.messages : run.messages;
                 const baseMsgs  = _dropOrphanToolCallGroups(_srcMsgs);
                 if (baseMsgs.length !== _srcMsgs.length) {

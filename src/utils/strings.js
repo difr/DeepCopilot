@@ -81,6 +81,10 @@ const STRINGS = {
     errTip400:     'The context may be too long or the message format may be invalid. Try clearing the session (Ctrl+K) and retrying.',
     errTitle5xx:   'Service error',
     errTip5xx:     'Server returned {code}. This is usually a temporary issue — retry in a few seconds.',
+    // Compaction is the one place where a failure must not degrade anything: the history is the
+    // product, so the turn stops and the messages stay exactly as they were.
+    errCompactTitle: 'Compaction failed',
+    errCompactTip:   'The summariser returned no checkpoint, so the turn stopped before anything was dropped — the history is intact. Check the account and the model, then retry.',
     errNetwork:    'Network connection failed',
     errTipNetwork: 'Cannot reach the API. Check your network, proxy, or firewall settings.',
     errAborted:    'Generation stopped',
@@ -143,6 +147,7 @@ const STRINGS = {
     // tool output shortened in place. The dropped-message count tells them apart, and
     // promising a summary that was never written is worse than saying nothing.
     noticeCompactedTitle: 'History compacted — {range}',
+    compactUnavailable:   'Compaction unavailable — history kept as it is',
     noticeCompactedBody:  'Older turns were replaced by a summary of themselves; it is kept as a card in the session panel.',
     noticeTrimmedTitle:   'Tool output trimmed — {range}',
     noticeTrimmedBody:    'Oversized tool results were shortened; the conversation itself is unchanged.',

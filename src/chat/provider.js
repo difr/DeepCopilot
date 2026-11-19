@@ -972,10 +972,18 @@ class ChatViewProvider {
                     sid,
                     focus: !!focus,
                     compacted: false,
+                    // Why nothing happened: the summariser failed and the history was left alone,
+                    // as opposed to "there was nothing to squeeze".
+                    reason: res.reason || null,
                     msgs: detBefore.msgsLen,
                     tok: detBefore.estTok,
                 });
-                this._post({ type: 'status', text: 'History already compact' });
+                this._post({
+                    type: 'status',
+                    text: res.reason === 'nothing-to-drop'
+                        ? 'Nothing to compact'
+                        : (res.reason ? t('compactUnavailable') : 'History already compact'),
+                });
             }
         } catch (e) {
             this._post({ type: 'error', text: `Compact failed: ${e.message}` });

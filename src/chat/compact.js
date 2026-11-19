@@ -809,25 +809,46 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
     const toDropMsgs = head.filter(m => !kept.has(m) && !_isCompactSummary(m));
     const dropped = head.length - kept.size - head.filter(_isCompactSummary).length;
 
-    // Step 3: produce summary content — LLM first, structured fallback.
+    // Nothing to drop and nothing carried over: a checkpoint here would add an empty message and
+    // remove nothing, and the caller would report a compaction that did not happen.
+    if (toDropMsgs.length === 0 && priorSummaryParts.length === 0) {
+        return { compacted: false, reason: 'nothing-to-drop', messages, dropped: 0, truncated: 0 };
+    }
+
+    // Step 3: produce summary content. The LLM writes it; the fact list is allowed only when the
+    // caller explicitly opted out of the model — the emergency path, which must not wait.
+    // A failed call is not a reason to replace the history with facts: the request that follows
+    // would fail for the same reason, so the only thing such a "summary" would buy is a lost
+    // context. The caller gets `reason` and leaves the messages alone.
     let summaryBody = '';
     let summarySource = 'none';
     // Ask the model only when something is actually being dropped: the summary is about the
     // discarded messages. What is handed to it, however, is the whole head — anchors and all —
     // because only that sequence matches the request the turn made, and the prompt cache keys
     // on exactly that prefix.
-    if (apiConfig && !apiConfig.noSummary && toDropMsgs.length > 0) {
-        const llmText = await summariseHead(head, apiConfig, messages);
-        if (llmText) { summaryBody = llmText; summarySource = 'llm'; }
-    }
-    if (!summaryBody) {
-        summarySource = 'facts';
-        const factLines = extractHeadFacts(toDropMsgs);
-        summaryBody = `${dropped} messages dropped`;
-        // The panel renders this as Markdown, where a single newline collapses into a
-        // space. Hence the blank line and the "- " markers: without them the fact list
-        // arrives as one unreadable run-on line.
-        if (factLines.length > 0) summaryBody += `.\n\nKey events:\n\n${factLines.map((l) => `- ${l}`).join('\n')}`;
+    if (toDropMsgs.length > 0) {
+        if (apiConfig && apiConfig.noSummary) {
+            summarySource = 'facts';
+            const factLines = extractHeadFacts(toDropMsgs);
+            summaryBody = `${dropped} messages dropped`;
+            // The panel renders this as Markdown, where a single newline collapses into a
+            // space. Hence the blank line and the "- " markers: without them the fact list
+            // arrives as one unreadable run-on line.
+            if (factLines.length > 0) summaryBody += `.\n\nKey events:\n\n${factLines.map((l) => `- ${l}`).join('\n')}`;
+        } else {
+            const llmText = apiConfig ? await summariseHead(head, apiConfig, messages) : null;
+            if (!llmText) {
+                return {
+                    compacted: false,
+                    reason: apiConfig ? 'summary-unavailable' : 'no-config',
+                    messages,
+                    dropped: 0,
+                    truncated: 0,
+                };
+            }
+            summaryBody = llmText;
+            summarySource = 'llm';
+        }
     }
 
     // Fold the earlier checkpoints in, one flat epoch each — but only for the fact fallback.
