@@ -830,16 +830,20 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
         if (factLines.length > 0) summaryBody += `.\n\nKey events:\n\n${factLines.map((l) => `- ${l}`).join('\n')}`;
     }
 
-    // Fold the earlier checkpoints in, one flat epoch each. They used to be prepended whole --
-    // every round appending a full copy of the previous checkpoint, wrapper and all -- so the
-    // third round carried three copies of each section. The model gets the history without the
-    // nesting, and since it may imitate that wrapper, its own answer is unwrapped the same way.
+    // Fold the earlier checkpoints in, one flat epoch each — but only for the fact fallback.
+    // A validated LLM checkpoint already consolidated them: the model received the previous
+    // checkpoint inside the head it summarised and was told to merge it, so prepending those
+    // bodies again is what turned the same bullet into thirteen copies over thirteen rounds.
     const ownEpoch = summaryBody
         ? ((_isLegacyWrapper(summaryBody) ? _priorEpochs(summaryBody).pop() : summaryBody) || summaryBody)
         : '';
-    const epochs = priorSummaryParts.flatMap(_priorEpochs);
-    if (ownEpoch) epochs.push(ownEpoch);
-    summaryBody = _mergeEpochs(epochs);
+    if (summarySource === 'llm') {
+        summaryBody = ownEpoch;
+    } else {
+        const epochs = priorSummaryParts.flatMap(_priorEpochs);
+        if (ownEpoch) epochs.push(ownEpoch);
+        summaryBody = _mergeEpochs(epochs);
+    }
 
     const summary = {
         role: 'user',

@@ -1,5 +1,11 @@
-// Stand: how prior checkpoints accumulate across compaction rounds, and that nuclear compaction
-// folds them the same way instead of nesting one checkpoint inside another.
+// Stand: what a checkpoint carries across compaction rounds, and that the emergency path folds
+// prior checkpoints instead of nesting them.
+//
+// The contract changed with idea #3: the summariser receives the previous checkpoint inside the
+// head it condenses and is told to merge it, so its answer is already the consolidated version.
+// Prepending the old bodies to that answer is what produced thirteen copies of the same bullet;
+// the normal path now trusts a checkpoint that passed validation, and only the fact fallback and
+// nuclearCompact concatenate.
 const path = require('path');
 const Module = require('module');
 const _resolve = Module._resolveFilename;
@@ -18,8 +24,10 @@ const SECTION = '## Goals\n' + 'x'.repeat(120) + '\n## Decisions\n' + 'y'.repeat
     + '\n## Progress\n' + 'z'.repeat(120) + '\n## Next Step\n' + 'w'.repeat(120);
 
 let fetches = 0;
-global.fetch = async () => {
+const bodies = [];
+global.fetch = async (url, init) => {
     fetches++;
+    bodies.push(String((init && init.body) || ''));
     return {
         ok: true,
         status: 200,
@@ -73,19 +81,20 @@ function check(label, cond, extra) {
         const headers = (cp.match(/## Goals/g) || []).length;
         const prior = (cp.match(/Prior compactions:/g) || []).length;
         console.log(`round ${round}: dropped ${res.dropped}, messages ${res.messages.length}, "## Goals" x${headers}, "Prior compactions:" x${prior}`);
-        // Правильное поведение: в чекпойнте ровно один комплект разделов, и обёртка
-        // "Prior compactions:" появляется один раз. Сейчас копий столько, сколько было
-        // раундов компакции, -- это и ловит проба.
+
         check(`round ${round} carries each section once`, headers === 1, `headers=${headers}`);
-        check(`round ${round} nests no further`, prior <= 1, `prior=${prior}`);
-        const marks = [];
-        for (let i = 1; i <= round; i++) if (cp.includes('EPOCH' + i)) marks.push(cp.indexOf('EPOCH' + i));
-        check(`round ${round} keeps all ${round} epoch bodies`, marks.length === round, `found ${marks.length}`);
-        check(`round ${round} orders them oldest first`, marks.every((v, i) => i === 0 || v > marks[i - 1]), `at ${marks.join(',')}`);
+        check(`round ${round} adds no wrapper of its own`, prior === 0, `prior=${prior}`);
+        check(`round ${round} keeps the model's answer`, cp.includes('EPOCH' + round));
+        if (round > 1) {
+            check(`round ${round} does not re-append the previous epoch`, !cp.includes('EPOCH' + (round - 1)));
+            check(`round ${round} was given the previous checkpoint`,
+                bodies[bodies.length - 1].includes('<compact-summary>'));
+        }
         messages = res.messages.concat(turns(20, 'round' + round), [{ role: 'user', content: 'next' }]);
     }
-    // The emergency path folds checkpoints too, or it reintroduces the nesting the normal path
-    // no longer produces: an older already-wrapped checkpoint must come out flat.
+
+    // The emergency path has no model to consolidate anything, so it must fold the prior
+    // checkpoints itself — flat, oldest first, one copy of each section.
     const wrappedOld = '<system-reminder>\n<compact-summary>\n' + SECTION + '\nEPOCHOLD\n'
         + 'Prior compactions:\n' + SECTION + '\nEPOCHOLDER\n\nThis compaction:\n' + SECTION
         + '\n</compact-summary>\n</system-reminder>';
