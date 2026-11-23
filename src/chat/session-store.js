@@ -36,6 +36,37 @@ function _countUserPrompts(msgs) {
     return msgs.filter(m => m.role === 'user' && !_isSummaryNode(m) && !_isInternalReminder(m)).length;
 }
 
+// Indices of the messages a reader would call questions: user role, not a checkpoint, not an
+// internal reminder.
+function _userPromptIndices(msgs) {
+    const out = [];
+    if (!Array.isArray(msgs)) return out;
+    for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (m && m.role === 'user' && !_isSummaryNode(m) && !_isInternalReminder(m)) out.push(i);
+    }
+    return out;
+}
+
+// Which message an edit dialog means. The dialog numbers the bubbles it rendered, while the
+// context also carries checkpoints and reminders with role 'user' — counting raw user messages
+// splices at the wrong ordinal. Both sides count real questions, and count them from the end:
+// the panel is a trimmed suffix of the context, the reminders are not in it.
+function _editTargetIndex(msgs, { index, indexFromEnd } = {}) {
+    const real = _userPromptIndices(msgs);
+    const fromEnd = Number(indexFromEnd);
+    const pos = Number.isFinite(fromEnd) ? real.length - 1 - fromEnd : Number(index);
+    return (Number.isFinite(pos) && pos >= 0 && pos < real.length) ? real[pos] : -1;
+}
+
+// How many turns an edit discards: every real question after the edited one. The dialog says this
+// before it saves, because the cut cannot be undone and is not obvious from the text alone.
+function _editDroppedTurns(msgs, coords = {}) {
+    const at = _editTargetIndex(msgs, coords);
+    if (at < 0) return 0;
+    return _userPromptIndices(msgs).filter((i) => i > at).length;
+}
+
 // Keep as many panel turns as the api tail still carries prompts, so what the
 // user reads and what the model is sent cannot drift apart.
 function _trimPanel(panel, keptPrompts) {
@@ -781,4 +812,4 @@ class SessionStore {
     }
 }
 
-module.exports = { SessionStore, _dropOrphanToolCallGroups };
+module.exports = { SessionStore, _dropOrphanToolCallGroups, _userPromptIndices, _editTargetIndex, _editDroppedTurns };

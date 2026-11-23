@@ -46,6 +46,7 @@ body.drawer-open #session-backdrop{display:none!important}
 .msgU-editor textarea{width:100%;min-height:48px;max-height:240px;resize:none;background:transparent;color:var(--vscode-input-foreground);border:none;outline:none;font-family:inherit;font-size:13px;line-height:1.5;padding:2px 0;box-sizing:border-box}
 .msgU-editor-bar{display:flex;justify-content:flex-end;gap:6px;font-size:11px}
 .msgU-editor-bar .hint{flex:1;color:var(--vscode-descriptionForeground);opacity:.7;align-self:center;font-size:10.5px}
+.msgU-edit-warn{font-size:11px;line-height:1.4;color:var(--vscode-editorWarning-foreground,#d7ba7d)}
 .msgU-editor-bar button{padding:3px 12px;border-radius:5px;font-size:11px;cursor:pointer;border:1px solid transparent;line-height:1.4}
 .msgU-editor-bar .btn-save{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:var(--vscode-button-background)}
 .msgU-editor-bar .btn-save:hover{background:var(--vscode-button-hoverBackground)}

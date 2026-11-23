@@ -4097,7 +4097,15 @@
       ta.style.height = "auto";
       ta.style.height = Math.min(ta.scrollHeight, 240) + "px";
     }
-    ta.addEventListener("input", grow);
+    ta.addEventListener("input", function(){
+      /* A changed text invalidates the confirmation: warn again before the next attempt. */
+      editor.dataset.confirmed = "";
+      var w = editor.querySelector(".msgU-edit-warn");
+      if (w) w.remove();
+      var s = editor.querySelector(".btn-save");
+      if (s) s.textContent = "Save";
+      grow();
+    });
     setTimeout(function(){ grow(); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
     var btnSave = editor.querySelector(".btn-save");
     var btnCancel = editor.querySelector(".btn-cancel");
@@ -4126,8 +4134,32 @@
     var newText = (ta.value || "").trim();
     if (!newText){ exitEditMode(msgU, false); return; }
     var idx = Number(msgU.dataset.msgIdx);
-    /* Remove all DOM nodes from this bubble onward (provider replay will rebuild) */
     var allMsgU = msgs.querySelectorAll(".msgU");
+    /* Editing cuts the history at this question: the turns below it refer to text that no longer
+     * exists, and their tool calls are paired with answers that no longer apply. Say the price
+     * once, before the cut, and let the second press mean "yes, drop them". */
+    var pos = -1;
+    for (var p = 0; p < allMsgU.length; p++){ if (allMsgU[p] === msgU){ pos = p; break; } }
+    var later = pos >= 0 ? allMsgU.length - 1 - pos : 0;
+    if (later > 0 && editor.dataset.confirmed !== "1"){
+      editor.dataset.confirmed = "1";
+      var warn = editor.querySelector(".msgU-edit-warn");
+      if (!warn){
+        warn = document.createElement("div");
+        warn.className = "msgU-edit-warn";
+        editor.insertBefore(warn, editor.querySelector(".msgU-editor-bar"));
+      }
+      warn.textContent = (later === 1
+        ? "Saving drops the 1 turn below this question."
+        : "Saving drops the " + later + " turns below this question.") + " Press Save again to confirm.";
+      var save = editor.querySelector(".btn-save");
+      if (save) save.textContent = later === 1 ? "Drop 1 turn" : "Drop " + later + " turns";
+      return;
+    }
+    /* Remove all DOM nodes from this bubble onward (provider replay will rebuild) */
+    /* The extension cannot count bubbles — its history also carries checkpoints and reminders —
+     * so it gets the distance from the end, where the panel and the context agree. */
+    var fromEnd = later;
     for (var i = 0; i < allMsgU.length; i++){
       if (Number(allMsgU[i].dataset.msgIdx) >= idx){
         var n = allMsgU[i];
@@ -4142,7 +4174,7 @@
     _userMsgCount = idx;
     _editPendingIdx = -1;
     /* Tell extension to truncate AND resend in one step */
-    vscode.postMessage({ type: "editUserSubmit", index: idx, text: newText });
+    vscode.postMessage({ type: "editUserSubmit", index: idx, indexFromEnd: fromEnd, text: newText });
   }
 
   /* Click delegation: code-block copy/insert buttons + file path links */

@@ -22,7 +22,7 @@ const { buildWebviewHtml, buildSidebarHintHtml } = require('../webview/html');
 const { buildTime } = require('../utils/build-info');
 const { mcpManager }       = require('../mcp');
 
-const { SessionStore } = require('./session-store');
+const { SessionStore, _editTargetIndex, _userPromptIndices, _editDroppedTurns } = require('./session-store');
 const { ToolExecutor } = require('./tool-executor');
 const { chatToolsFromSettings, chatSystemPrompt, resolveInteractionMode, buildCompactApiConfig } = require('./compact-request');
 const { AgentLoop }    = require('./agent-loop');
@@ -1187,12 +1187,7 @@ class ChatViewProvider {
     _handleEditUserMessage(msg) {
         const run = this._activeRun();
         if (!run || run.busy) return;
-        const idx = Number(msg.index);
-        if (!Number.isFinite(idx) || idx < 0) return;
-        let userCount = -1, spliceAt = -1;
-        for (let i = 0; i < run.messages.length; i++) {
-            if (run.messages[i].role === 'user') { userCount++; if (userCount === idx) { spliceAt = i; break; } }
-        }
+        const spliceAt = _editTargetIndex(run.messages, msg);
         if (spliceAt < 0) return;
         const m = run.messages[spliceAt];
         let text = typeof m.content === 'string' ? m.content
@@ -1200,30 +1195,36 @@ class ChatViewProvider {
         text = text.replace(/^<context-state>[\s\S]*?<\/context-state>\s*/, '')
                    .replace(/^---\s*\n[\s\S]*?\n---\s*\n\n?/, '')
                    .replace(/<attachment path="[^"]*">[\s\S]*?<\/attachment>\n\n?/g, '').trim();
-        run.messages.splice(spliceAt);
+        // Nothing is cut here. Opening the dialog is not a decision — the truncation happens on
+        // save, after the reader has been told how many turns it costs.
         this._post({ type: 'editFillInput', text });
     }
 
     async _handleEditUserSubmit(msg) {
         const idx     = Number(msg.index);
         const newText = String(msg.text || '').trim();
-        if (!newText || !Number.isFinite(idx) || idx < 0) return;
+        // Either numbering is enough: the shipped client sends both, one that sends only the
+        // distance from the end should not be ignored.
+        if (!newText || !(Number(msg.index) >= 0 || Number(msg.indexFromEnd) >= 0)) return;
 
         const run = this._activeRun();
         if (run?.busy && run?.abortCtrl) { try { run.abortCtrl.abort(); } catch {} run.busy = false; }
 
+        const fromEnd = Number(msg.indexFromEnd);
         if (run) {
-            let userCount = -1, spliceAt = -1;
-            for (let i = 0; i < run.messages.length; i++) {
-                if (run.messages[i].role === 'user') { userCount++; if (userCount === idx) { spliceAt = i; break; } }
-            }
+            const dropped = _editDroppedTurns(run.messages, msg);
+            Logger.info('EDIT_TURN', { sid: this._store.sessionId, dropped, index: idx, indexFromEnd: Number(msg.indexFromEnd) });
+            const spliceAt = _editTargetIndex(run.messages, msg);
             if (spliceAt >= 0) run.messages.splice(spliceAt);
             if (Array.isArray(run.events)) {
-                let echoCount = -1, cutAt = -1;
+                // Echoes are rendered one per question, so the panel's own numbering applies —
+                // and it is counted from the end for the same reason the context is.
+                const echoes = [];
                 for (let i = 0; i < run.events.length; i++) {
-                    if (run.events[i]?.type === 'userEcho') { echoCount++; if (echoCount === idx) { cutAt = i; break; } }
+                    if (run.events[i]?.type === 'userEcho') echoes.push(i);
                 }
-                if (cutAt >= 0) run.events.splice(cutAt);
+                const pos = Number.isFinite(fromEnd) ? echoes.length - 1 - fromEnd : idx;
+                if (pos >= 0 && pos < echoes.length) run.events.splice(echoes[pos]);
             }
         }
 
@@ -1231,15 +1232,19 @@ class ChatViewProvider {
             const list = this._store.all();
             const s    = list.find(x => x.id === this._store.sessionId);
             if (s) {
-                const trimAt = (arr) => {
-                    if (!Array.isArray(arr)) return;
-                    let uc = -1, cut = -1;
-                    for (let i = 0; i < arr.length; i++) {
-                        if (arr[i].role === 'user') { uc++; if (uc === idx) { cut = i; break; } }
-                    }
-                    if (cut >= 0) arr.splice(cut);
+                // The panel keeps only the bubbles a reader can see; the api array also holds
+                // checkpoints and reminders, so it is cut by the same rule as the run above.
+                const cutPanel = () => {
+                    if (!Array.isArray(s.messages)) return;
+                    const users = s.messages.map((m, i) => (m.role === 'user' ? i : -1)).filter(i => i >= 0);
+                    const pos = Number.isFinite(fromEnd) ? users.length - 1 - fromEnd : idx;
+                    if (pos >= 0 && pos < users.length) s.messages.splice(users[pos]);
                 };
-                trimAt(s.messages); trimAt(s.apiMessages);
+                cutPanel();
+                if (Array.isArray(s.apiMessages)) {
+                    const cut = _editTargetIndex(s.apiMessages, msg);
+                    if (cut >= 0) s.apiMessages.splice(cut);
+                }
                 s.updatedAt = Date.now();
                 await this._store.set(list);
             }
