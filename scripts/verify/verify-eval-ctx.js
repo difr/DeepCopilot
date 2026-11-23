@@ -1,40 +1,36 @@
-// Checks evalCtxExpected straight out of agent-loop.js: pair present, pair
-// missing (the shadowing hazard), and a history that shrank after an edit.
-const fs = require('fs');
+// The expected-size calculation moved out of the loop and into context-meter.js, so this checks
+// the meter itself rather than slicing evalCtxExpected out of agent-loop.
 const path = require('path');
+const { measure, expectedTokens } = require(path.join(__dirname, '..', '..', 'src', 'chat', 'context-meter.js'));
 
-const src = fs.readFileSync(path.join(__dirname, '../../src/chat/agent-loop.js'), 'utf8');
-const from = src.indexOf('let estTokens = 0, ctxExpected = 0;');
-const to   = src.indexOf('evalCtxExpected();', from);
-const code = src.slice(from, to);
-
-const run = (lastCtx, lastEst, estScale, messages) => new Function(
-    'estimateMessagesTokens', 'sysPrompt', 'run', 'tokCtx',
-    '_lastCtxTokens', '_lastEstTokens', 'estScale',
-    code + '\nreturn { r: () => { evalCtxExpected(); return { estTokens, ctxExpected }; } };',
-)(
-    require('../../src/chat/compact').estimateMessagesTokens,
-    'SYS',
-    { messages },
-    { provider: 'deepseek', model: 'deepseek-flash' },
-    lastCtx, lastEst, estScale,
-).r();
+let fails = 0;
+function ok(name, cond, extra) {
+    console.log((cond ? ' ok  ' : ' FAIL ') + name + (cond || !extra ? '' : '\n       ' + extra));
+    if (!cond) fails++;
+}
 
 const mk = (n, len) => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'm' + i + ' ' + 'x'.repeat(len) }));
+const estimate = (messages) => messages.reduce((n, m) => n + Math.ceil(String(m.content || '').length / 4), 0);
 
-// A: a reported pair exists -> fact + growth * ratio
-const msgsA = mk(40, 400);
-const a = run(100000, 40000, 2.5, msgsA);
-console.log('pair present  : est', a.estTokens, '-> ctxExpected', a.ctxExpected,
-    '| expected', Math.round(100000 + Math.max(0, a.estTokens - 40000) * 2.5));
+/* A. A reported pair exists: the fact anchors the number and only the growth is repriced. */
+const histA = mk(40, 400);
+const estA = estimate([{ role: 'system', content: 'SYS' }, ...histA]);
+const a = measure({ estimate, systemPrompt: 'SYS', history: histA, tokensCtx: {}, lastFact: 100000, lastEst: 40000 });
+ok('the fact anchors the number', a.used === 100000 + Math.round(Math.max(0, estA - 40000) * (100000 / 40000)), `${a.used} vs ${estA}`);
+ok('and the source is the sample', a.source === 'sample', a.source);
 
-// B: no pair (first turn, or the turn after a compaction) -> estimate * estScale
-const msgsB = mk(40, 400);
-const b = run(0, 0, 2.8, msgsB);
-console.log('no pair       : est', b.estTokens, '-> ctxExpected', b.ctxExpected,
-    '| expected', Math.round(b.estTokens * 2.8), '| NaN?', Number.isNaN(b.ctxExpected));
+/* B. No pair yet (first turn, or the turn right after a compaction): the smoothed ratio rules. */
+const histB = mk(40, 400);
+const b = measure({ estimate, systemPrompt: 'SYS', history: histB, tokensCtx: {}, lastFact: 0, lastEst: 0, scale: 2.8 });
+ok('no fact falls back to the scale', b.used === Math.round(b.estTokens * 2.8), `${b.used} vs ${b.estTokens}`);
+ok('and the source says estimate', b.source === 'estimate', b.source);
 
-// C: the history shrank (a user message was edited) -> floor keeps the fact
-const msgsC = mk(4, 10);
-const c = run(100000, 50000, 2.5, msgsC);
-console.log('history shrank: est', c.estTokens, '-> ctxExpected', c.ctxExpected, '(expect 100000, the known fact)');
+/* C. The history shrank (a user message was edited): the known fact is a floor, not a target. */
+const c = measure({ estimate, systemPrompt: 'SYS', history: mk(4, 10), tokensCtx: {}, lastFact: 100000, lastEst: 50000 });
+ok('a shrunken history never drops below the fact', c.used === 100000, String(c.used));
+
+/* D. A scale below one would hide growth, so it is clamped. */
+ok('a degenerate scale cannot shrink the estimate', expectedTokens(1000, 0, 0, 0.2) === 1000);
+
+console.log(fails ? `\n${fails} FAIL` : '\nno FAIL');
+process.exit(fails ? 1 : 0);

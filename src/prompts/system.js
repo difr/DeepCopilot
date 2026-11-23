@@ -23,6 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { wsRoot } = require('../utils/paths');
+const { budgetSection } = require('../chat/context-meter');
 
 // ---------- static core (cacheable across all requests) ----------
 
@@ -426,7 +427,16 @@ function buildSystemPrompt(opts = {}) {
     //                  <  skill index (skill set changes)
     //                  <  user memory (~/.deepcopilot/memory.md edits)
     //                  <  workspace instructions (DEEPCOPILOT.md / CLAUDE.md edits)
-    const dynamicParts = [getEnvironmentSection(osName)];
+    const dynamicParts = [];
+    // The budget the harness enforces, stated once as a fact. It changes only when the model or
+    // the compaction settings change — and a model change discards the prefix cache anyway — so
+    // it belongs near the stable end, not next to the per-turn data.
+    //
+    // A generated copy of the prompt cannot show this section: its numbers come from the active
+    // model, so `.deep-copilot/docs/system-prompt.md` (built from BASE_SYSTEM_PROMPT) describes
+    // everything except this block, which is injected per turn.
+    if (opts.contextBudget) dynamicParts.push(budgetSection(opts.contextBudget));
+    dynamicParts.push(getEnvironmentSection(osName));
     dynamicParts.push(getProblemSolvingParadigm());
     const skillIdx = readSkillIndex();
     if (skillIdx) dynamicParts.push(skillIdx);

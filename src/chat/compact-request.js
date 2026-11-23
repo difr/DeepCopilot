@@ -24,9 +24,13 @@ function resolveInteractionMode(cfg) {
 
 // The system prompt a turn sends. `prompts/system` is required lazily: it reads workspace state,
 // and a caller that only wants the tool set should not pay for that.
-function chatSystemPrompt(mode) {
+//
+// `contextBudget` carries the numbers the prompt states as fixed facts (window, compaction
+// threshold, hard limit). It is identical for every request of a turn, so it stays in the
+// cacheable prefix; a value that moved per request would invalidate the whole prompt.
+function chatSystemPrompt(mode, contextBudget) {
     const { buildSystemPrompt } = require('../prompts/system');
-    return buildSystemPrompt({ includeWorkspaceInstructions: true, mode });
+    return buildSystemPrompt({ includeWorkspaceInstructions: true, mode, contextBudget });
 }
 
 // The tool set the turn carries, and therefore the one compaction must carry too: none in ask

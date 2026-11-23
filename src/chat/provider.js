@@ -824,7 +824,9 @@ class ChatViewProvider {
         const provider = str(cfg.get('provider')) || 'deepseek';
         const providers = require('../providers');
         const model     = providers.resolveModel(provider, str(cfg.get('defaultModel')));
-        const modelCfg  = providers.getModel(provider, model) || {};
+        // Same fallback as the turn's own resolution (agent-loop.js), or the two would quote
+        // different limits in the system prompt and pay a cache miss on every manual compaction.
+        const modelCfg  = providers.getModel(provider, model) || { contextWindow: 65536, maxOutputTokens: 16384 };
         const baseUrl  = str(cfg.get('apiBaseUrl'));
         const apiKey   = await this._context.secrets.get('deepseekAgent.apiKey');
 
@@ -855,9 +857,16 @@ class ChatViewProvider {
         // source (compact-request.js) — so the summariser's prefill is served from the prompt
         // cache instead of being paid for in full.
         const interactionMode = resolveInteractionMode(cfg);
+        // One policy for both halves of the manual path: the prompt quotes its numbers, and the
+        // tail below is capped against the same values.
+        const policy = readCompactPolicy(cfg, modelCfg, Logger);
         const apiConfig = buildCompactApiConfig({
             apiKey, baseUrl, model, provider, focus: effectiveFocus,
-            systemPrompt: chatSystemPrompt(interactionMode),
+            systemPrompt: chatSystemPrompt(interactionMode, {
+                window: policy.window,
+                budget: policy.budget,
+                hardLimit: policy.hardLimit,
+            }),
             tools: chatToolsFromSettings({
                 cfg,
                 noTools: interactionMode === 'ask',
@@ -876,7 +885,7 @@ class ChatViewProvider {
         //    `/compact` answers "already compact" while the context still holds 176k tokens.
         //    A manual squeeze is an explicit request, so the tail is also capped at a fraction
         //    of the history.
-        const policyTail = readCompactPolicy(cfg, modelCfg, Logger).keepTail;
+        const policyTail = policy.keepTail;
         // A squeeze keeps at least this many messages: below that there is nothing left to
         // summarise, and the tail would span the whole history anyway.
         const MANUAL_TAIL_MIN = 20;
@@ -1188,7 +1197,8 @@ class ChatViewProvider {
         const m = run.messages[spliceAt];
         let text = typeof m.content === 'string' ? m.content
             : (Array.isArray(m.content) ? (m.content.find(p => p?.type === 'text')?.text || '') : '');
-        text = text.replace(/^---\s*\n[\s\S]*?\n---\s*\n\n?/, '')
+        text = text.replace(/^<context-state>[\s\S]*?<\/context-state>\s*/, '')
+                   .replace(/^---\s*\n[\s\S]*?\n---\s*\n\n?/, '')
                    .replace(/<attachment path="[^"]*">[\s\S]*?<\/attachment>\n\n?/g, '').trim();
         run.messages.splice(spliceAt);
         this._post({ type: 'editFillInput', text });

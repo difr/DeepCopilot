@@ -21,6 +21,7 @@ const {
     estimateMessagesTokens, autoCompactIfNeeded, nuclearCompact, ToolArgsStreamer,
 } = require('./compact');
 const { readCompactPolicy } = require('./compact-policy');
+const { measure, expectedTokens, contextStateBlock } = require('./context-meter');
 const { chatToolsFromSettings, chatSystemPrompt, resolveInteractionMode, buildCompactApiConfig, buildRequestMessages } = require('./compact-request');
 const { AskGate, parseAskBlock, brokenBlockAsCode } = require('./ask-block');
 const { _dropOrphanToolCallGroups } = require('./session-store');
@@ -165,6 +166,34 @@ class AgentLoop {
         const mode    = str(cfg.get('approvalMode')) || 'manual';
         const modelCfg = getModel(provider, resolveModel(provider, model)) || { contextWindow: 65536, maxOutputTokens: 16384 };
 
+        // Everything that describes the budget for this turn. Read before the user message is
+        // built, because that message carries the state line for it, and before the prompt is
+        // built, because the prompt quotes the same numbers as fixed facts.
+        const interactionMode = resolveInteractionMode(cfg);
+        // Compaction policy — settings-driven, validated and documented in one place. The
+        // defaults reproduce the historical numbers (75% budget / 1200 messages / 300 tail /
+        // 90% ceiling) but scale with the active model instead of being pinned to one window.
+        const policy = readCompactPolicy(cfg, modelCfg, Logger);
+        const sysPrompt = chatSystemPrompt(interactionMode, {
+            window: policy.window,
+            budget: policy.budget,
+            hardLimit: policy.hardLimit,
+        });
+
+        // Seed from the persisted record: a window reload wipes the in-memory numbers, but the
+        // store still holds what the provider reported for this session. Without the seed the
+        // first iteration of the turn recomputes a ~2x-low estimate — the ring drops back to a
+        // tilde and the compaction trigger measures against the wrong scale — until the first
+        // call of the turn reports a fresh fact.
+        const _seed = this._store.all().find(x => x.id === sid);
+        let _lastCtxTokens = Math.max(0, Number(_seed && _seed.lastPromptTokens) || 0);
+        let _lastCtxWindow = 0;
+        // Char-heuristic size of the prompt the last reported fact belongs to. The ratio of the
+        // two converts our estimates into provider units: the heuristic runs ~3x low on dense
+        // tool output.
+        let _lastEstTokens = Math.max(0, Number(_seed && _seed.lastEstTokens) || 0);
+        const estScale = this._store.estScale(sid);
+
         // Build attachment block (active editor context)
         const attachment = this._buildAttachment();
         let attachmentBlocks = attachment ? attachment + '\n\n' : '';
@@ -250,6 +279,33 @@ class AgentLoop {
             this._postSessionList();
         } else {
             run.reply = { user: text, asst: '', thoughts: '' };
+            // The state before the turn goes into the message itself. A separate message would be
+            // read as the turn's intent by the compaction anchor (it looks for the last real user
+            // turn) and would need its own marker everywhere; inside the message, both the anchor
+            // and the panel keep working unchanged, and the request stays byte-identical to the
+            // history that gets persisted.
+            const before = measure({
+                estimate: estimateMessagesTokens,
+                systemPrompt: sysPrompt,
+                history: run.messages,
+                tokensCtx: { provider, model },
+                lastFact: _lastCtxTokens,
+                lastEst: _lastEstTokens,
+                scale: estScale,
+            });
+            const stateLine = contextStateBlock({
+                used: before.used,
+                window: policy.window,
+                messages: run.messages.length,
+                maxMessages: policy.maxMessages,
+                budget: policy.budget,
+            });
+            if (Array.isArray(userContent)) {
+                const head = userContent[0] && userContent[0].type === 'text' ? userContent[0].text : '';
+                userContent = [{ type: 'text', text: stateLine + '\n\n' + head }, ...userContent.slice(1)];
+            } else {
+                userContent = stateLine + '\n\n' + userContent;
+            }
             run.messages.push({ role: 'user', content: userContent });
             Logger.info('USER_SEND', { sid, len: (text || '').length, model, baseUrl, mode, text: (text || '').slice(0, 2000) });
             this._postToRun(run, { type: 'userEcho', text });
@@ -275,17 +331,10 @@ class AgentLoop {
             });
         };
 
-        const interactionMode = resolveInteractionMode(cfg);
-        const sysPrompt = chatSystemPrompt(interactionMode);
         const _itersRaw = Number(cfg.get('maxIterations'));
         // 0 (or unset) means "run until task is complete" — stagnation detection
         // (repeat-tool hints + ABAB cycle guard) is the real runaway guard.
         const MAX_ITERS = (_itersRaw > 0) ? Math.min(200, _itersRaw) : 9999;
-        // Compaction policy — settings-driven, validated and documented in one
-        // place. The defaults reproduce the historical numbers (700K budget /
-        // 400 messages / 200 tail / 900K ceiling on a 1M window) but now scale
-        // with the active model instead of being pinned to DeepSeek's window.
-        const policy = readCompactPolicy(cfg, modelCfg, Logger);
         const COMPACT_BUDGET       = policy.budget;
         const COMPACT_MAX_MESSAGES = policy.maxMessages; // hard cap, see the trigger below
         // Messages kept verbatim when the head is summarised: 200 leaves the
@@ -344,19 +393,8 @@ class AgentLoop {
         let turnUsage = null, turnCost = 0;
         let messagesSnapshot = null; // snapshot of run.messages before each API call; restored on protocol error
 
-        // Seed from the persisted record: a window reload wipes the in-memory
-        // numbers, but the store still holds what the provider reported for this
-        // session. Without the seed the first iteration of the turn recomputes a
-        // ~2x-low estimate — the ring drops back to a tilde and the compaction
-        // trigger measures against the wrong scale — until the first call of the
-        // turn reports a fresh fact.
-        const _seed = this._store.all().find(x => x.id === sid);
-        let _lastCtxTokens = Math.max(0, Number(_seed && _seed.lastPromptTokens) || 0);
-        let _lastCtxWindow = 0;
-        // Char-heuristic size of the prompt the last reported fact belongs to.
-        // The ratio of the two converts our estimates into provider units: the
-        // heuristic runs ~3x low on dense tool output.
-        let _lastEstTokens = Math.max(0, Number(_seed && _seed.lastEstTokens) || 0);
+        // Seed values are read at the top of the turn, together with the policy — see the
+        // comment there for why they cannot be re-derived here.
 
         // ── Bg-job end notifications (terminal-monitor push) ──────────────────
         // Collect events from background terminals; injected as system-reminders
@@ -501,21 +539,19 @@ class AgentLoop {
                 // turn of a session, or the turn right after a compaction. The
                 // session's smoothed ratio is the only honest number there — 1
                 // would understate every estimate by the same 2-3x.
-                const estScale = this._store.estScale(sid);
                 let estTokens = 0, ctxExpected = 0;
                 const evalCtxExpected = () => {
-                    estTokens = estimateMessagesTokens([{ role: 'system', content: sysPrompt }, ...run.messages], tokCtx);
-                    if (_lastCtxTokens > 0 && _lastEstTokens > 0) {
-                        // Ratio of the last reported pair, applied to the growth
-                        // since it. The floor matters: a user message can be edited,
-                        // which drops the messages after it, and a negative delta
-                        // would push the expectation below a fact we already know.
-                        const ratio = _lastCtxTokens / _lastEstTokens;
-                        const delta = Math.max(0, estTokens - _lastEstTokens);
-                        ctxExpected = _lastCtxTokens + Math.round(delta * ratio);
-                    } else {
-                        ctxExpected = Math.round(estTokens * estScale);
-                    }
+                    const m = measure({
+                        estimate: estimateMessagesTokens,
+                        systemPrompt: sysPrompt,
+                        history: run.messages,
+                        tokensCtx: tokCtx,
+                        lastFact: _lastCtxTokens,
+                        lastEst: _lastEstTokens,
+                        scale: estScale,
+                    });
+                    estTokens = m.estTokens;
+                    ctxExpected = m.used;
                 };
                 evalCtxExpected();
                 const overByCount  = run.messages.length > COMPACT_MAX_MESSAGES;
