@@ -282,7 +282,12 @@ function _snapshotIsCurrent(snapshot, fullHistory) {
     return true;
 }
 
-async function summariseHead(headMessages, apiConfig, fullHistory) {
+// A checkpoint that passes validation has four sections and at least 400 characters, and in
+// practice runs to ten thousand; a source below this floor can only be replaced by something
+// longer, so the model is not asked at all. See the check in autoCompactIfNeeded.
+const MIN_SUMMARY_SOURCE = 2000;
+
+async function summariseHead(headMessages, apiConfig, fullHistory, sourceChars = 0) {
     const { apiKey, baseUrl: rawBaseUrl, model, provider = 'deepseek', focus, prefixMessages, tools, lastRequestMessages, reasoningEffort } = apiConfig || {};
     if (!model) return null;
 
@@ -531,19 +536,25 @@ async function summariseHead(headMessages, apiConfig, fullHistory) {
         // call and a sentence of work instead of the sections. Accepting that as the summary
         // replaces the history with a fragment, so it is retried once with a firmer instruction
         // and otherwise reported as no summary at all, which sends the caller to the fact list.
-        const isCheckpoint = (r) => r.toolCalls === 0 && r.sections >= 4 && r.text.length >= 400;
+        //
+        // The fourth condition is the one that makes the word "compaction" honest: a summary
+        // that is not shorter than what it replaced has enlarged the history, not condensed it.
+        const isCheckpoint = (r) => r.toolCalls === 0 && r.sections >= 4 && r.text.length >= 400
+            && !(sourceChars > 0 && r.text.length >= sourceChars);
         const seq1 = await ask('', 1);
         if (isCheckpoint(seq1)) return seq1.text;
         // An HTTP failure is not a bad answer: asking again only repeats the failed call.
         if (seq1.apiError) return null;
         Logger.info('COMPACT_SUMMARY_REJECTED', {
             seq: 1, chars: seq1.text.length, sections: seq1.sections, tool_calls: seq1.toolCalls,
+            source_chars: sourceChars,
             preview: seq1.text.slice(0, 200),
         });
         const seq2 = await ask('Answer with the checkpoint sections only. Do not call any tool.', 2);
         if (isCheckpoint(seq2)) return seq2.text;
         Logger.info('COMPACT_SUMMARY_REJECTED', {
             seq: 2, chars: seq2.text.length, sections: seq2.sections, tool_calls: seq2.toolCalls,
+            source_chars: sourceChars,
             preview: seq2.text.slice(0, 200),
         });
         return null;
@@ -836,7 +847,21 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
             // arrives as one unreadable run-on line.
             if (factLines.length > 0) summaryBody += `.\n\nKey events:\n\n${factLines.map((l) => `- ${l}`).join('\n')}`;
         } else {
-            const llmText = apiConfig ? await summariseHead(head, apiConfig, messages) : null;
+            // What the summary must beat to count as a compaction.
+            const sourceChars = toDropMsgs.reduce((n, m) => {
+                const c = m.content;
+                if (typeof c === 'string') return n + c.length;
+                if (Array.isArray(c)) return n + c.reduce((k, p) => k + (p && typeof p.text === 'string' ? p.text.length : 0), 0);
+                return n;
+            }, 0);
+            // Below this a checkpoint cannot win: validation demands four sections and at least
+            // 400 characters, and a real one runs to ten thousand, so a span this small can only
+            // be replaced by something longer. Asking twice (the retry) to prove that costs a
+            // minute and ends in "unavailable", which reads as a failure when nothing broke.
+            if (sourceChars > 0 && sourceChars < MIN_SUMMARY_SOURCE) {
+                return { compacted: false, reason: 'nothing-to-drop', messages, dropped: 0, truncated: 0 };
+            }
+            const llmText = apiConfig ? await summariseHead(head, apiConfig, messages, sourceChars) : null;
             if (!llmText) {
                 return {
                     compacted: false,

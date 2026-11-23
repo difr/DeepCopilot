@@ -53,6 +53,22 @@ global.fetch = async () => {
             },
         };
     }
+    if (mode === 'huge') {
+        // Shaped like a checkpoint — four sections, no tool calls — but longer than the span it
+        // is supposed to replace. Accepting it would enlarge the history, not condense it.
+        const body = '## Goals\n' + 'x'.repeat(3000) + '\n## Work\n' + 'y'.repeat(3000)
+            + '\n## Files\n' + 'z'.repeat(3000) + '\n## Next\n' + 'w'.repeat(3000);
+        return {
+            ok: true, status: 200,
+            async text() { return ''; },
+            async json() {
+                return {
+                    choices: [{ message: { role: 'assistant', content: body } }],
+                    usage: { prompt_tokens: 10, completion_tokens: 2, prompt_cache_hit_tokens: 0 },
+                };
+            },
+        };
+    }
     return { ok: false, status: 500, async text() { return ''; }, async json() { return {}; } };
 };
 
@@ -121,6 +137,19 @@ const ok = (name, cond, extra) => {
     ok('nothing to drop writes no empty checkpoint', res6.compacted === false, JSON.stringify(res6.reason));
     ok('and says why', res6.reason === 'nothing-to-drop', res6.reason);
     ok('the model is not asked for it either', fetches === fetchesBefore6);
+
+    /* 7. A reply that is shaped like a checkpoint but longer than its source is not a compaction. */
+    mode = 'huge';
+    const res7 = await autoCompactIfNeeded(turns(40, 'big'), 200, 4, { ...baseConfig }, 0);
+    ok('a summary longer than its source is refused', res7.compacted === false, JSON.stringify(res7.reason));
+    ok('and reported as no summary at all', res7.reason === 'summary-unavailable', res7.reason);
+
+    /* 8. A source too small to be beaten: no model call, and no error either. */
+    const small = turns(6, 'tiny');
+    const fetchesBefore8 = fetches;
+    const res8 = await autoCompactIfNeeded(small, 200, 2, { ...baseConfig }, 0);
+    ok('a small source is not sent to the model', fetches === fetchesBefore8);
+    ok('and reads as nothing to compact', res8.compacted === false && res8.reason === 'nothing-to-drop', res8.reason);
 
     console.log(fails ? `\n${fails} FAIL` : '\nno FAIL');
     process.exit(fails ? 1 : 0);
