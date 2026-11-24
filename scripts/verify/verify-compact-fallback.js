@@ -93,12 +93,15 @@ const ok = (name, cond, extra) => {
     ok('the reason names the failed summary', res.reason === 'summary-unavailable', res.reason);
     ok('the messages come back untouched', res.messages.length === before);
     ok('the input array is not rewritten', history.length === before);
+    ok('a failed request has nothing to charge', res.summaryUsage == null, JSON.stringify(res.summaryUsage));
 
     /* 2. The model answers twice with something that is not a checkpoint. */
     mode = 'tool-call';
     const res2 = await autoCompactIfNeeded(turns(40, 'second'), 200, 4, { ...baseConfig }, 0);
     ok('a rejected reply does not fall back to facts', res2.compacted === false, JSON.stringify(res2.reason));
     ok('and says why', res2.reason === 'summary-unavailable', res2.reason);
+    ok('both attempts are charged', !!res2.summaryUsage && res2.summaryUsage.prompt_tokens === 20,
+        JSON.stringify(res2.summaryUsage));
 
     /* 3. No API config at all: same answer, different reason. */
     const res3 = await autoCompactIfNeeded(turns(40, 'third'), 200, 4, null, 0);

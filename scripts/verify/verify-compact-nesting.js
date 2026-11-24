@@ -85,6 +85,12 @@ function check(label, cond, extra) {
         check(`round ${round} carries each section once`, headers === 1, `headers=${headers}`);
         check(`round ${round} adds no wrapper of its own`, prior === 0, `prior=${prior}`);
         check(`round ${round} keeps the model's answer`, cp.includes('EPOCH' + round));
+        if (round === 1) {
+            // The summariser's own tokens travel back with the summary, so the turn can charge
+            // them to the account; a mock that reports 100 prompt tokens must show up here.
+            check('the summariser usage comes back', res.summaryUsage && res.summaryUsage.prompt_tokens === 100,
+                JSON.stringify(res.summaryUsage));
+        }
         if (round > 1) {
             check(`round ${round} does not re-append the previous epoch`, !cp.includes('EPOCH' + (round - 1)));
             check(`round ${round} was given the previous checkpoint`,

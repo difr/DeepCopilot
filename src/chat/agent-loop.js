@@ -21,7 +21,7 @@ const {
     estimateMessagesTokens, autoCompactIfNeeded, nuclearCompact, ToolArgsStreamer,
 } = require('./compact');
 const { readCompactPolicy } = require('./compact-policy');
-const { measure, expectedTokens, contextStateBlock } = require('./context-meter');
+const { measure, contextStateBlock } = require('./context-meter');
 const { chatToolsFromSettings, chatSystemPrompt, resolveInteractionMode, buildCompactApiConfig, buildRequestMessages } = require('./compact-request');
 const { AskGate, parseAskBlock, brokenBlockAsCode } = require('./ask-block');
 const { _dropOrphanToolCallGroups } = require('./session-store');
@@ -579,6 +579,14 @@ class AgentLoop {
                 const compactRes = (overByCount || overByTokens)
                     ? await autoCompactIfNeeded(run.messages, compactBudget, COMPACT_KEEP_TAIL, compactApiConfig(), _lastCtxTokens)
                     : { compacted: false };
+                // The summariser's own requests are part of what this turn cost: each attempt
+                // carries the whole head as a prompt, including the one whose answer is thrown
+                // away and the ones behind a squeeze that failed. Folded before the reason checks
+                // below, so a turn that stops on COMPACT_UNAVAILABLE still records what it spent.
+                if (compactRes.summaryUsage) {
+                    turnUsage = sumUsage(turnUsage, compactRes.summaryUsage);
+                    try { turnCost += computeCost(model, compactRes.summaryUsage, Date.now()).cost_cny; } catch { /* pricing must not fail a turn */ }
+                }
                 // A summariser that failed leaves the history as it was: sending the request anyway
                 // would fail for the same reason, so the turn stops with the history intact. The
                 // other reason — nothing droppable in the head — is not fatal: the request still
@@ -626,6 +634,9 @@ class AgentLoop {
                         // Which summariser produced the text: 'llm', 'facts' (fallback),
                         // or 'none'. Without it a silent LLM timeout is invisible here.
                         summary   : compactRes.summarySource,
+                        // What the summariser itself cost: attempts included, since a rejected
+                        // answer is paid for like an accepted one.
+                        summary_tokens: compactRes.summaryUsage ? compactRes.summaryUsage.total_tokens : 0,
                         msgs_after: run.messages.length,
                         ctx_before: ctxBefore,
                         ctx_after : ctxExpected, // estimate: no fact for the new history yet
@@ -1370,11 +1381,44 @@ class AgentLoop {
             // Force-final summary when iteration cap is hit with no reply yet
             if (iter > MAX_ITERS && !run.reply.asst.trim()) {
                 Logger.info('FORCE_FINAL_SUMMARY', { iter });
+                // Everything this last-ditch block spends belongs to the turn, and none of it
+                // passes through the loop's usage event. Each request reports itself here, with
+                // its own cache rate and its own price: one blended figure would describe neither
+                // the squeeze nor the reply.
+                const addForce = (u) => {
+                    if (!u) return;
+                    turnUsage = sumUsage(turnUsage, u);
+                    let cost_cny = 0, breakdown = null;
+                    try {
+                        ({ cost_cny, breakdown } = computeCost(model, u, Date.now()));
+                        turnCost += cost_cny;
+                    } catch { /* pricing must not fail a turn */ }
+                    const hit = Number(u.prompt_cache_hit_tokens || 0);
+                    const miss = Number(u.prompt_cache_miss_tokens || 0);
+                    const cache_hit_rate = (hit + miss) > 0 ? +(hit / (hit + miss)).toFixed(4) : null;
+                    if (cache_hit_rate !== null) Logger.info('CACHE_HIT_RATE', { sid, iter, hit, miss, rate: cache_hit_rate });
+                    // Posted unconditionally, like the loop's own event: an empty usage adds zeros,
+                    // and a missing total_tokens would otherwise hide a request that did cost money.
+                    this._postToRun(run, {
+                        type: 'usage',
+                        usage: {
+                            ...u,
+                            cost_cny,
+                            breakdown,
+                            model,
+                            cache_hit_rate,
+                            turn_usage: turnUsage ? { ...turnUsage, cost_cny: turnCost } : null,
+                        },
+                    });
+                };
                 const compactRes = await autoCompactIfNeeded(
                     run.messages, Math.floor(COMPACT_BUDGET * 0.6), COMPACT_KEEP_TAIL,
                     compactApiConfig(),
                     _lastCtxTokens
                 );
+                // Charged the same way the main path charges its own squeeze: the summariser's
+                // attempts carry the whole head, and this turn is about to end.
+                addForce(compactRes.summaryUsage);
                 // The force-final reply still has to be produced, so a failed summary is not fatal
                 // here — but it must leave a trace, otherwise the only sign is a request that came
                 // out larger than the compaction was meant to make it.
@@ -1383,6 +1427,7 @@ class AgentLoop {
                         trigger: 'force-final', sid, iter,
                         compacted: false, reason: compactRes.reason,
                         msgs: run.messages.length,
+                        summary_tokens: compactRes.summaryUsage ? compactRes.summaryUsage.total_tokens : 0,
                     });
                 }
                 const _srcMsgs  = compactRes.compacted ? compactRes.messages : run.messages;
@@ -1405,7 +1450,7 @@ class AgentLoop {
                 // instruction and drops the tool set, so it is not the shape a compaction has to
                 // replay. The iteration above left a snapshot of the real request in place, and it
                 // is still a prefix of the history after the reply below is appended.
-                await streamChat(
+                const forceRes = await streamChat(
                     { provider, apiKey, baseUrl, messages: finalMsgs, model, noTools: true },
                     {
                         onDelta:    t => {
@@ -1417,6 +1462,9 @@ class AgentLoop {
                     },
                     signal,
                 ).catch(e => { Logger.info('FORCE_FINAL_SUMMARY_ERROR', { message: e.message }); return {}; });
+                // This reply is part of the turn too; dropping its usage left the biggest request
+                // of a runaway turn out of the totals.
+                addForce(forceRes && forceRes.usage);
                 const forceTail = forceGate.finish();
                 if (forceTail.rest) this._postToRun(run, { type: 'replyDelta', text: forceTail.rest });
                 if (forceTail.block) {

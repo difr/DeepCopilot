@@ -3690,7 +3690,7 @@
           var n = mm.compacted | 0;
           var body = String(mm.text || "").trim();
           card.innerHTML =
-            "<div class=\"sys-notice-title\">History compacted" + (n > 0 ? " — " + n + " earlier messages" : "") + "</div>";
+            "<div class=\"sys-notice-title\">History compacted" + (n > 0 ? " — " + n + " earlier cards hidden" : "") + "</div>";
           if (body) {
             card.insertAdjacentHTML("beforeend",
               "<details><summary>Summary kept for the model</summary><div class=\"sys-notice-body\"></div></details>");

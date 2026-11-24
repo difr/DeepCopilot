@@ -950,6 +950,8 @@ class ChatViewProvider {
                     truncated: res.truncated,
                     bodies: res.bodiesTruncated || 0,
                     summary: res.summarySource,
+                    // The summariser's own requests, rejected attempts included.
+                    summary_tokens: res.summaryUsage ? res.summaryUsage.total_tokens : 0,
                 });
                 this._post({
                     type: 'status',
@@ -986,6 +988,8 @@ class ChatViewProvider {
                     reason: res.reason || null,
                     msgs: detBefore.msgsLen,
                     tok: detBefore.estTok,
+                    // A failed squeeze is still paid for: two attempts carry the whole head.
+                    summary_tokens: res.summaryUsage ? res.summaryUsage.total_tokens : 0,
                 });
                 this._post({
                     type: 'status',
@@ -993,6 +997,12 @@ class ChatViewProvider {
                         ? 'Nothing to compact'
                         : (res.reason ? t('compactUnavailable') : 'History already compact'),
                 });
+            }
+            // The squeeze spends tokens of its own, and the footer balance hangs off the chat's
+            // usage event — a path that posts none. Refreshed after either outcome, but only when
+            // something was actually sent: "nothing to compact" makes no request at all.
+            if (res.compacted || res.summaryUsage) {
+                try { this._refreshBalance(true); } catch { /* the balance is never worth failing over */ }
             }
         } catch (e) {
             this._post({ type: 'error', text: `Compact failed: ${e.message}` });

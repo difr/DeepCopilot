@@ -22,6 +22,7 @@
 // Used only for autoCompact triggers, never for billing.
 
 const tokenCounter = require('../api/token-counter');
+const { sumUsage } = require('./usage-sum');
 
 function estimateTokens(text, ctx) {
     return tokenCounter.countText(text, ctx);
@@ -528,7 +529,7 @@ async function summariseHead(headMessages, apiConfig, fullHistory, sourceChars =
                 has_text: !!text,
                 tool_calls: toolCalls,
             });
-            return { text, sections, toolCalls };
+            return { text, sections, toolCalls, usage };
         };
 
         // A reply counts as a checkpoint only if it looks like one. The agent framing in the
@@ -541,23 +542,29 @@ async function summariseHead(headMessages, apiConfig, fullHistory, sourceChars =
         // that is not shorter than what it replaced has enlarged the history, not condensed it.
         const isCheckpoint = (r) => r.toolCalls === 0 && r.sections >= 4 && r.text.length >= 400
             && !(sourceChars > 0 && r.text.length >= sourceChars);
+        // Every attempt costs a full head's worth of prompt tokens, including the one whose answer
+        // is thrown away. `spent` carries them all back, so a rejected or abandoned squeeze still
+        // shows up in the turn's bill instead of vanishing with the text.
+        let spent = null;
         const seq1 = await ask('', 1);
-        if (isCheckpoint(seq1)) return seq1.text;
+        if (seq1.usage) spent = sumUsage(spent, seq1.usage);
+        if (isCheckpoint(seq1)) return { text: seq1.text, usage: spent };
         // An HTTP failure is not a bad answer: asking again only repeats the failed call.
-        if (seq1.apiError) return null;
+        if (seq1.apiError) return { text: '', usage: spent };
         Logger.info('COMPACT_SUMMARY_REJECTED', {
             seq: 1, chars: seq1.text.length, sections: seq1.sections, tool_calls: seq1.toolCalls,
             source_chars: sourceChars,
             preview: seq1.text.slice(0, 200),
         });
         const seq2 = await ask('Answer with the checkpoint sections only. Do not call any tool.', 2);
-        if (isCheckpoint(seq2)) return seq2.text;
+        if (seq2.usage) spent = sumUsage(spent, seq2.usage);
+        if (isCheckpoint(seq2)) return { text: seq2.text, usage: spent };
         Logger.info('COMPACT_SUMMARY_REJECTED', {
             seq: 2, chars: seq2.text.length, sections: seq2.sections, tool_calls: seq2.toolCalls,
             source_chars: sourceChars,
             preview: seq2.text.slice(0, 200),
         });
-        return null;
+        return { text: '', usage: spent };
     } catch (e) {
         Logger.info('COMPACT_SUMMARY_FAIL', { error: String((e && e.message) || e) });
         return null;
@@ -833,6 +840,7 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
     // context. The caller gets `reason` and leaves the messages alone.
     let summaryBody = '';
     let summarySource = 'none';
+    let summaryUsage = null;
     // Ask the model only when something is actually being dropped: the summary is about the
     // discarded messages. What is handed to it, however, is the whole head — anchors and all —
     // because only that sequence matches the request the turn made, and the prompt cache keys
@@ -861,17 +869,22 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
             if (sourceChars > 0 && sourceChars < MIN_SUMMARY_SOURCE) {
                 return { compacted: false, reason: 'nothing-to-drop', messages, dropped: 0, truncated: 0 };
             }
-            const llmText = apiConfig ? await summariseHead(head, apiConfig, messages, sourceChars) : null;
-            if (!llmText) {
+            const llm = apiConfig ? await summariseHead(head, apiConfig, messages, sourceChars) : null;
+            if (!llm || !llm.text) {
                 return {
                     compacted: false,
                     reason: apiConfig ? 'summary-unavailable' : 'no-config',
                     messages,
                     dropped: 0,
                     truncated: 0,
+                    // The attempts were paid for even though nothing came back.
+                    summaryUsage: llm ? llm.usage : null,
                 };
             }
-            summaryBody = llmText;
+            summaryBody = llm.text;
+            // The summariser's own tokens: the caller folds them into the turn's cost, otherwise
+            // the one request that can carry half a million prompt tokens is billed but not shown.
+            summaryUsage = llm.usage || null;
             summarySource = 'llm';
         }
     }
@@ -924,7 +937,7 @@ async function autoCompactIfNeeded(messages, budgetTokens, keepTail, apiConfig =
             bodiesTruncated = fitted.touched;
         }
     }
-    return { messages: out, compacted: true, dropped, truncated: truncCount, bodiesTruncated, summarySource };
+    return { messages: out, compacted: true, dropped, truncated: truncCount, bodiesTruncated, summarySource, summaryUsage };
 }
 
 // ─── Body-truncate fallback ────────────────────────────────────────────────
