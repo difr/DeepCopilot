@@ -299,6 +299,9 @@ class AgentLoop {
         const COMPACT_KEEP_TAIL    = policy.keepTail;
         const MODEL_CTX_HARD_LIMIT = policy.hardLimit;
         const askMode = interactionMode === 'ask';
+        // What every turn-level method needs from the caller. One object instead of six names
+        // repeated in each signature; per-call values stay in the second argument.
+        const turnCtx = { sid, provider, apiKey, baseUrl, model, sysPrompt, askMode };
         // Assembled on demand, never captured: the force-final path at the end of the turn
         // lives outside the iteration loop, and MCP tools can change between iterations.
         // Both the turn and this config build their tool set through the same helper with
@@ -513,8 +516,8 @@ class AgentLoop {
                 evalCtxExpected();
                 const overByCount  = run.messages.length > COMPACT_MAX_MESSAGES;
                 const overByTokens = ctxExpected > COMPACT_BUDGET;
-                await this._compactIfNeeded(run, {
-                    sid, iter, model, overByCount, overByTokens, budget: COMPACT_BUDGET,
+                await this._compactIfNeeded(run, turnCtx, {
+                    iter, overByCount, overByTokens, budget: COMPACT_BUDGET,
                     keepTail: COMPACT_KEEP_TAIL, maxMessages: COMPACT_MAX_MESSAGES, ctxExpected,
                     lastCtxTokens: _lastCtxTokens, compactApiConfig, turn, postProgress, tokCtx, estScale,
                     recomputeCtx: () => {
@@ -543,42 +546,8 @@ class AgentLoop {
                 } catch { /* never block the loop on a UI broadcast */ }
                 checkAbort();
 
-                // Plan nudge
-                if (run.plan && Array.isArray(run.plan.steps) && run.plan.steps.length) {
-                    const hasOpen  = run.plan.steps.some(s => s.status !== 'done');
-                    const staleFor = iter - (run.planUpdatedIter || 0);
-                    if (hasOpen && staleFor >= 4 && run._lastPlanNudgeIter !== run.planUpdatedIter) {
-                        run._lastPlanNudgeIter = run.planUpdatedIter;
-                        const lines = run.plan.steps.map((s, i) => {
-                            const mark = s.status === 'done' ? '[x]'
-                                : s.status === 'in_progress' ? '[~]'
-                                : s.status === 'blocked' ? '[!]' : '[ ]';
-                            return `  ${i + 1}. ${mark} ${s.title}`;
-                        }).join('\n');
-                        run.messages.push({
-                            role: 'user',
-                            content: `<system-reminder>\nActive plan (you set this earlier):\n${lines}\n\nUpdate it via \`update_plan\` whenever you finish a step or change scope. Exactly one step should be \`in_progress\`. If the plan is complete, mark all steps \`done\` and produce the final user-facing reply.\n</system-reminder>`,
-                        });
-                        Logger.info('PLAN_NUDGE_INJECTED', { sid, iter, staleFor });
-                    }
-                }
+                this._injectIterationHints(run, turnCtx, { iter, toolGuard });
 
-                // Issue #100 — active verification nudge
-                // Inject once per turn when the user's request is fix/debug oriented and
-                // run_shell has not yet been called.  Encourages the model to close the
-                // "edit → verify" loop autonomously.
-                if (toolGuard.wantsVerifyNudge && !toolGuard.verifyNudgeEmitted) {
-                    toolGuard.verifyNudgeEmitted = true;
-                    run.messages.push({
-                        role: 'user',
-                        content: `<system-reminder>\nThis is a fix or debug task. After every code change, proactively run the relevant tests / build / lint via \`run_shell\` to verify the fix. Do NOT ask the user to run commands manually unless they require interactive input.\n</system-reminder>`,
-                    });
-                    Logger.info('VERIFY_NUDGE_INJECTED', { sid, iter });
-                }
-
-                // effectiveSysPrompt: no longer modified per-iter; skill is now injected as
-                // synthetic tool call + result in run.messages (see pre-loop section above).
-                const effectiveSysPrompt = sysPrompt;
                 let assistantText = '';
                 let reasoningText = '';
 
@@ -596,51 +565,21 @@ class AgentLoop {
                 // results appended after the last call, and the raw estimate is
                 // ~3x low — neither is safe as a ceiling check.
                 // ── Pre-flight hard cap: the emergency ladder, then nuclear ──
-                await this._preflightCompact(run, {
-                    sid, iter, provider, model, sysPrompt, tokCtx,
+                await this._preflightCompact(run, turnCtx, {
+                    iter, tokCtx,
                     lastCtxTokens: _lastCtxTokens, hardLimit: MODEL_CTX_HARD_LIMIT, ctxExpected,
                 });
-                // Rebuild msgs in case pre-flight compaction modified run.messages
-                // Issue #145: final guard — strip any orphan assistant{tool_calls}
-                // group that may have survived compaction / a mid-turn crash before
-                // we send the request. Cheap (single pass) and idempotent.
-                const _sanitized = _dropOrphanToolCallGroups(run.messages);
-                if (_sanitized.length !== run.messages.length) {
-                    Logger.info('ORPHAN_TOOLCALL_DROPPED', {
-                        sid, iter,
-                        before: run.messages.length,
-                        after:  _sanitized.length,
-                        site:   'preflight',
-                    });
-                    run.messages = _sanitized;
-                }
-                const finalMsgs = buildRequestMessages({
-                    provider, model,
-                    systemPrompt: effectiveSysPrompt,
-                    history: run.messages,
+                const { msgs: finalMsgs, snapshot } = this._assembleRequest(run, turnCtx, {
+                    iter, estTokens, ctxExpected, lastCtxTokens: _lastCtxTokens, checkAbort,
                 });
-                // Logged here rather than at the top of the iteration: the pre-flight cap above
-                // and the orphan cleanup just before it can both shorten run.messages, so a count
-                // taken earlier disagreed with the request that followed on the same iteration.
-                Logger.info('ITER_START', {
-                    sid, iter, msg_count: finalMsgs.length,
-                    ctx_tokens: _lastCtxTokens || null, // provider-reported fact, null until the first call
-                    est_tokens: ctxExpected,            // expected size in provider units (fact + scaled growth)
-                    raw_est_tokens: estTokens,          // raw char heuristic: est_tokens / raw_est_tokens is the scale
-                });
-                // After the log, so a stopped turn still records that its iteration had started.
-                checkAbort();
-
-                // Snapshot current (valid) state before the API call. Restored in the
-                // catch block if a protocol error (e.g. HTTP 400) corrupts run.messages.
-                messagesSnapshot = [...run.messages];
+                messagesSnapshot = snapshot;
 
                 // A fresh gate for every request: a panel shown in one iteration must not leave
                 // the gate closed for the next one, or its tags would reach the webview as text.
                 askGate = new AskGate();
-                const res = await this._streamOnce(run, {
-                    provider, apiKey, baseUrl, model, askMode, chatTools, messages: finalMsgs,
-                    signal, sid, iter, postProgress, gate: askGate, estTokens, turn, flushDelta,
+                const res = await this._streamOnce(run, turnCtx, {
+                    chatTools, messages: finalMsgs,
+                    signal, iter, postProgress, gate: askGate, estTokens, turn, flushDelta,
                     onText: (delta) => {
                         pendingDelta += delta;
                         const now = Date.now();
@@ -702,8 +641,8 @@ class AgentLoop {
                     //     narrate progress if desired.
                     //   - MAX_WAIT_MS hard ceiling prevents eternal wait (e.g. 4 h).
                     if (myBgJobs().size > 0) {
-                        const outcome = await this._waitForBackgroundJobs(run, {
-                            sid, iter, assistantText, myBgJobs, checkAbort, signal, postProgress,
+                        const outcome = await this._waitForBackgroundJobs(run, turnCtx, {
+                            iter, assistantText, myBgJobs, checkAbort, signal, postProgress,
                             maxWaitPerTurn: MAX_BG_WAIT_PER_TURN, waitStart: BG_WAIT_TURN_START,
                         });
                         if (outcome === 'break') break;
@@ -749,16 +688,15 @@ class AgentLoop {
                 // scheduler fires.
                 // ── yield_turn: model explicitly suspended this turn ──────────
                 if (run._yieldRequested) {
-                    if (this._handleYield(run, { sid, iter, assistantText }) === 'continue') continue;
+                    if (this._handleYield(run, turnCtx, { iter, assistantText }) === 'continue') continue;
                     break;
                 }
             } // end while
 
             // Force-final summary when iteration cap is hit with no reply yet
             if (iter > MAX_ITERS && !run.reply.asst.trim()) {
-                await this._forceFinalReply(run, {
-                    provider, apiKey, baseUrl, model, sysPrompt, signal, sid, iter,
-                    compactApiConfig, compactBudget: COMPACT_BUDGET, keepTail: COMPACT_KEEP_TAIL,
+                await this._forceFinalReply(run, turnCtx, {
+                    signal, iter, compactApiConfig, compactBudget: COMPACT_BUDGET, keepTail: COMPACT_KEEP_TAIL,
                     lastCtxTokens: _lastCtxTokens, turn,
                 });
             }
@@ -1039,10 +977,11 @@ class AgentLoop {
      * room, ask for a plain-text summary with the tools off, and charge both requests — the
      * summariser and the reply — to the turn. They never pass through the loop's usage event.
      */
-    async _forceFinalReply(run, {
-        provider, apiKey, baseUrl, model, sysPrompt, signal, sid, iter,
+    async _forceFinalReply(run, ctx, {
+        signal, iter,
         compactApiConfig, compactBudget, keepTail, lastCtxTokens, turn,
     }) {
+        const { provider, apiKey, baseUrl, model, sysPrompt, sid } = ctx;
         Logger.info('FORCE_FINAL_SUMMARY', { iter });
         // Everything this last-ditch block spends belongs to the turn, and none of it
         // passes through the loop's usage event. Each request reports itself here, with
@@ -1153,10 +1092,11 @@ class AgentLoop {
      * Returns what the iteration produced; the caller decides what to do with the tool calls.
      * `onText` carries the partial text that has to reach the webview as it streams.
      */
-    async _streamOnce(run, {
-        provider, apiKey, baseUrl, model, askMode, chatTools, messages, signal, sid, iter,
+    async _streamOnce(run, ctx, {
+        chatTools, messages, signal, iter,
         postProgress, gate, estTokens, turn, flushDelta, onText,
     }) {
+        const { provider, apiKey, baseUrl, model, askMode, sid } = ctx;
         let assistantText = '', reasoningText = '';
         let lastTokens = 0;
         let lastUsageAt = null;
@@ -1327,8 +1267,9 @@ class AgentLoop {
      * calls on polls. Returns 'break' when the turn should end now and 'continue' when the
      * outer loop has something new to send (a job ended, or a progress snapshot went in).
      */
-    async _waitForBackgroundJobs(run, { sid, iter, assistantText, myBgJobs, checkAbort,
+    async _waitForBackgroundJobs(run, ctx, { iter, assistantText, myBgJobs, checkAbort,
         signal, postProgress, maxWaitPerTurn, waitStart }) {
+        const { sid } = ctx;
         // Remove stale entries before waiting so we don't spin on
         // jobs that ended without firing their SI end event.
         cleanupStaleJobs();
@@ -1459,7 +1400,8 @@ class AgentLoop {
      * first, so the chat does not freeze without explanation; then the turn ends.
      * Returns 'continue' when another request is due, 'break' when the turn is over.
      */
-    _handleYield(run, { sid, iter, assistantText }) {
+    _handleYield(run, ctx, { iter, assistantText }) {
+            const { sid } = ctx;
             const _yr = run._yieldRequested;
             run._yieldRequested = null;
 
@@ -1498,10 +1440,11 @@ class AgentLoop {
      * charge it, and tell the panel. Leaves the history untouched when the summary fails — that
      * case is fatal for the turn and is raised by the caller.
      */
-    async _compactIfNeeded(run, {
-        sid, iter, model, overByCount, overByTokens, budget, keepTail, maxMessages,
+    async _compactIfNeeded(run, ctx, {
+        iter, overByCount, overByTokens, budget, keepTail, maxMessages,
         ctxExpected, lastCtxTokens, compactApiConfig, turn, postProgress, recomputeCtx, tokCtx, estScale,
     }) {
+        const { sid, model } = ctx;
         let compactBudget = budget;
         if (overByCount && !overByTokens) {
             // A count-only fire has no token pressure to satisfy, so its
@@ -1611,9 +1554,10 @@ class AgentLoop {
      * increasingly small tail is tried first, without the summariser; if even that is not
      * enough, the history drops to {first user, summary, last user} and the turn continues.
      */
-    async _preflightCompact(run, {
-        sid, iter, provider, model, sysPrompt, tokCtx, lastCtxTokens, hardLimit, ctxExpected,
+    async _preflightCompact(run, ctx, {
+        iter, tokCtx, lastCtxTokens, hardLimit, ctxExpected,
     }) {
+        const { sid, provider, model, sysPrompt } = ctx;
         let preflightTokens = ctxExpected;
         if (preflightTokens > hardLimit) {
             // Aggressive ladder — try increasingly small tails before going nuclear.
@@ -1671,6 +1615,89 @@ class AgentLoop {
                 // preflightTokens is intentionally not re-read after this point;
                 // the next iteration recalculates it from scratch.
             }
+        }
+    }
+
+    /**
+     * The array actually put on the wire: final orphan sweep, request assembly, the start log,
+     * and the snapshot the catch block restores if the call corrupts the history.
+     */
+    _assembleRequest(run, ctx, { iter, estTokens, ctxExpected, lastCtxTokens, checkAbort }) {
+        const { sid, provider, model, sysPrompt } = ctx;
+        // Rebuild msgs in case pre-flight compaction modified run.messages
+        // Issue #145: final guard — strip any orphan assistant{tool_calls}
+        // group that may have survived compaction / a mid-turn crash before
+        // we send the request. Cheap (single pass) and idempotent.
+        const _sanitized = _dropOrphanToolCallGroups(run.messages);
+        if (_sanitized.length !== run.messages.length) {
+            Logger.info('ORPHAN_TOOLCALL_DROPPED', {
+                sid, iter,
+                before: run.messages.length,
+                after:  _sanitized.length,
+                site:   'preflight',
+            });
+            run.messages = _sanitized;
+        }
+        const finalMsgs = buildRequestMessages({
+            provider, model,
+            systemPrompt: sysPrompt,
+            history: run.messages,
+        });
+        // Logged here rather than at the top of the iteration: the pre-flight cap above
+        // and the orphan cleanup just before it can both shorten run.messages, so a count
+        // taken earlier disagreed with the request that followed on the same iteration.
+        Logger.info('ITER_START', {
+            sid, iter, msg_count: finalMsgs.length,
+            ctx_tokens: lastCtxTokens || null, // provider-reported fact, null until the first call
+            est_tokens: ctxExpected,            // expected size in provider units (fact + scaled growth)
+            raw_est_tokens: estTokens,          // raw char heuristic: est_tokens / raw_est_tokens is the scale
+        });
+        // After the log, so a stopped turn still records that its iteration had started.
+        checkAbort();
+
+        // Snapshot current (valid) state before the API call. Restored in the
+        // catch block if a protocol error (e.g. HTTP 400) corrupts run.messages.
+        const snapshot = [...run.messages];
+        return { msgs: finalMsgs, snapshot };
+    }
+
+    /**
+     * The two reminders an iteration can carry into its request: a stale plan, and the nudge to
+     * verify a fix once the turn has touched the shell.
+     */
+    _injectIterationHints(run, ctx, { iter, toolGuard }) {
+        const { sid } = ctx;
+        // Plan nudge
+        if (run.plan && Array.isArray(run.plan.steps) && run.plan.steps.length) {
+            const hasOpen  = run.plan.steps.some(s => s.status !== 'done');
+            const staleFor = iter - (run.planUpdatedIter || 0);
+            if (hasOpen && staleFor >= 4 && run._lastPlanNudgeIter !== run.planUpdatedIter) {
+                run._lastPlanNudgeIter = run.planUpdatedIter;
+                const lines = run.plan.steps.map((s, i) => {
+                    const mark = s.status === 'done' ? '[x]'
+                        : s.status === 'in_progress' ? '[~]'
+                        : s.status === 'blocked' ? '[!]' : '[ ]';
+                    return `  ${i + 1}. ${mark} ${s.title}`;
+                }).join('\n');
+                run.messages.push({
+                    role: 'user',
+                    content: `<system-reminder>\nActive plan (you set this earlier):\n${lines}\n\nUpdate it via \`update_plan\` whenever you finish a step or change scope. Exactly one step should be \`in_progress\`. If the plan is complete, mark all steps \`done\` and produce the final user-facing reply.\n</system-reminder>`,
+                });
+                Logger.info('PLAN_NUDGE_INJECTED', { sid, iter, staleFor });
+            }
+        }
+
+        // Issue #100 — active verification nudge
+        // Inject once per turn when the user's request is fix/debug oriented and
+        // run_shell has not yet been called.  Encourages the model to close the
+        // "edit → verify" loop autonomously.
+        if (toolGuard.wantsVerifyNudge && !toolGuard.verifyNudgeEmitted) {
+            toolGuard.verifyNudgeEmitted = true;
+            run.messages.push({
+                role: 'user',
+                content: `<system-reminder>\nThis is a fix or debug task. After every code change, proactively run the relevant tests / build / lint via \`run_shell\` to verify the fix. Do NOT ask the user to run commands manually unless they require interactive input.\n</system-reminder>`,
+            });
+            Logger.info('VERIFY_NUDGE_INJECTED', { sid, iter });
         }
     }
 }
