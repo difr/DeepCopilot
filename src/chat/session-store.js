@@ -12,6 +12,16 @@ const { t, tf } = require('../utils/strings');
 const { Logger } = require('../logger');
 const { readCompactPolicy } = require('./compact-policy');
 const { smoothScale, clampScale } = require('./token-scale');
+const { SessionStorage, canonical } = require('./session-storage');
+
+// What the index may carry. Anything else that reaches `set()` is dropped and logged: the heavy
+// arrays belong to the payload file, and a new field has to be classified on purpose.
+const INDEX_FIELDS = [
+    'id', 'title', 'preview', 'msgCount', 'model', 'mode', 'ws',
+    'createdAt', 'updatedAt', 'lastOpenedAt', 'pinned', 'unread',
+    'lastPromptTokens', 'lastEstTokens', 'ctxEstScale', 'totals', 'missing',
+];
+const LEGACY_ONLY_FIELDS = new Set(['messages', 'apiMessages', 'archived']);
 
 // A compact summary is a user-role message carrying this marker (see
 // `_isCompactSummary` in compact.js). The check is duplicated here on purpose:
@@ -183,7 +193,7 @@ class SessionStore {
      *   onDeleteRun  : (id: string) => void,
      * }} opts
      */
-    constructor(globalState, { getCurrentWs, post, getBusy, onDeleteRun }) {
+    constructor(globalState, { getCurrentWs, post, getBusy, onDeleteRun, dir }) {
         this._gs         = globalState;
         this._getCurrentWs = getCurrentWs;  // () => workspace root path
         this._post       = post;            // (msg) => void  (direct webview send)
@@ -191,18 +201,37 @@ class SessionStore {
         this._onDeleteRun = onDeleteRun;    // (id) => void   (abort + remove from _runs)
         this.sessionId   = null;            // currently displayed session id (null = empty view)
 
-        // Issue #169: archive semantics changed from "soft-hide + export" to
-        // "pure export". Sessions that were previously hidden by the old
-        // archive action are stuck invisible in globalState. Run a one-shot
-        // idempotent migration that flips every `archived: true` back to
-        // `false` so those records reappear in the sidebar after upgrade.
-        // Guarded by a globalState boolean so we only do this once per user.
-        // Fire-and-forget: the migration runs asynchronously and triggers
-        // postList() itself once it finishes, so the sidebar refreshes as
-        // soon as the migrated data is persisted (not necessarily on the
-        // very next tick).
+        // Disk mode: the heavy arrays live in one NDJSON file per session under `dir`; the
+        // Memento keeps the index. Without `dir` (older tests, environments with no storage
+        // path) the store keeps everything in Memento exactly as before.
+        this._disk = dir ? new SessionStorage(dir) : null;
+        this._migrated = !this._disk;
+        // Disk storage becomes usable only when the migration finished: until then the legacy
+        // blob in Memento is the only complete copy, and a turn that ran in between would write
+        // its tail into an empty file and lose the history above it.
+        this._startupError = null;
+        this._ready = (async () => {
+            try {
+                if (this._disk) await this._migrateStorageIfNeeded();
+                await this._reconcileStorage();
+            } catch (err) {
+                // Failure is state, not a crashed promise: the user can ask for a retry, and a
+                // rejected `_ready` would keep rejecting afterwards even once the retry worked.
+                this._startupError = err;
+                Logger.info('SESSION_STARTUP_FAILED', { message: (err && err.message) || String(err) });
+            }
+        })();
         this._migrateArchivedFlagIfNeeded();
     }
+
+    /** Resolves once the store is usable; throws the startup failure so activation can react. */
+    async ready() {
+        await this._ready;
+        if (this._startupError) throw this._startupError;
+    }
+
+    /** Disk storage is live only after v1 → v2 has completed. */
+    get _live() { return !!(this._disk && this._migrated); }
 
     /**
      * One-time migration for issue #169. Idempotent: subsequent runs no-op
@@ -241,8 +270,177 @@ class SessionStore {
 
     async set(list) {
         list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        if (list.length > 100) list = list.slice(0, 100);
-        await this._gs.update('deepseekAgent.sessions', list);
+        // No cap: the index entry is ~250 bytes, and dropping the oldest record would now mean
+        // deleting its payload file at the next reconcile — a silent loss the old blob cap never
+        // caused. The sidebar shows whatever the index holds.
+        // Disk mode keeps only the index here; the arrays are already in the payload file.
+        const out = this._live ? list.map((s) => this._indexEntry(s)) : list;
+        await this._gs.update('deepseekAgent.sessions', out);
+    }
+
+    /** One index record: metadata only, unknown fields reported and dropped. */
+    _indexEntry(s) {
+        const out = {};
+        for (const k of INDEX_FIELDS) if (s[k] !== undefined) out[k] = s[k];
+        for (const k of Object.keys(s)) {
+            if (out[k] === undefined && !LEGACY_ONLY_FIELDS.has(k)) {
+                Logger.info('SESSION_INDEX_UNKNOWN_FIELD', { id: s.id, field: k });
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Read a session's payload into the cache without touching the index record. `load()` and the
+     * activation warm-up use it so the synchronous read in `loadApiMessages` hits memory instead
+     * of the disk on the extension-host thread.
+     */
+    async preload(id) {
+        if (!this._live) return;
+        try {
+            this._disk.dropExcept([id]);
+            await this._disk.read(id);
+        } catch { /* a broken file opens empty, not fatal */ }
+    }
+
+    /** Warm the session this window will open; best effort, never blocks activation. */
+    async preloadActive() {
+        try {
+            await this._ready;
+            if (this._startupError) return;
+            const s = this.workspaceSession();
+            if (s) await this.preload(s.id);
+        } catch { /* best effort */ }
+    }
+
+    /** Fill a record's arrays from disk. No-op in memory mode, or when already loaded. */
+    _hydrate(s) {        if (!this._live || !s) return s;
+        if (Array.isArray(s.messages) && Array.isArray(s.apiMessages)) return s;
+        const p = this._disk.readSync(s.id);
+        s.messages = p.panel.slice();
+        s.apiMessages = p.api.slice();
+        if (p.missing) s.missing = true;
+        return s;
+    }
+
+    /**
+     * v1 → v2: the heavy arrays move into one NDJSON file per session, the Memento key keeps the
+     * index. Asynchronous and chunked (one session per tick) so activation never blocks on tens of
+     * megabytes; idempotent, with a lock so two windows do not migrate in parallel.
+     */
+    async _migrateStorageIfNeeded() {
+        const gs = this._gs;
+        let acquired = false;
+        try {
+            if ((Number(gs.get('deepseekAgent.sessionsVersion', 0)) || 0) >= 2) { this._migrated = true; return; }
+            const blob = gs.get('deepseekAgent.sessions', []);
+            const hasArrays = Array.isArray(blob)
+                && blob.some((s) => Array.isArray(s.messages) || Array.isArray(s.apiMessages));
+            if (!hasArrays) {
+                // Already an index, only the version flag is missing (a crash between the two
+                // writes). Do not migrate again.
+                await gs.update('deepseekAgent.sessionsVersion', 2);
+                this._migrated = true;
+                return;
+            }
+            const startedAt = Number(gs.get('deepseekAgent.sessionsMigrating', 0)) || 0;
+            if (startedAt && Date.now() - startedAt < 2 * 60_000) {
+                // Another window is migrating. It will replace the blob with the index, so this
+                // window can neither migrate (two writers) nor work (its turns would land in a blob
+                // that is about to be replaced). Wait for it, and fail loudly rather than quietly
+                // falling back to the old format.
+                const deadline = Date.now() + 60_000;
+                while (Date.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 250));
+                    if ((Number(gs.get('deepseekAgent.sessionsVersion', 0)) || 0) >= 2) {
+                        this._migrated = true;
+                        Logger.info('SESSION_STORAGE_MIGRATED_ELSEWHERE', {});
+                        return;
+                    }
+                }
+                throw new Error('another window is migrating and did not finish in time');
+            }
+            await gs.update('deepseekAgent.sessionsMigrating', Date.now());
+            acquired = true;
+
+            const index = [];
+            for (const s of blob) {
+                const messages = Array.isArray(s.messages) ? s.messages : [];
+                const apiMessages = Array.isArray(s.apiMessages) ? s.apiMessages : [];
+                await this._disk.rewrite(s.id, { panel: messages, api: apiMessages });
+                // Verify by content, not by count: a converter that loses a field but keeps the
+                // record count would pass a count check and fail this one. All-or-nothing: a
+                // single mismatch aborts the migration and the blob stays the source of truth.
+                const back = await this._disk.read(s.id);
+                const same = JSON.stringify(canonical(back.panel)) === JSON.stringify(canonical(messages))
+                    && JSON.stringify(canonical(back.api)) === JSON.stringify(canonical(apiMessages));
+                if (!same) throw new Error('verify mismatch: ' + s.id);
+                const entry = { ...s };
+                delete entry.messages;
+                delete entry.apiMessages;
+                delete entry.archived; // legacy flag, reset by the #169 migration anyway
+                index.push(entry);
+                await new Promise((r) => setTimeout(r, 0)); // let other extensions breathe
+            }
+            await this.set(index);
+            await gs.update('deepseekAgent.sessionsVersion', 2);
+            await gs.update('deepseekAgent.sessionsMigrating', 0);
+            this._migrated = true;
+            Logger.info('SESSION_STORAGE_MIGRATED', { sessions: index.length });
+            this.postList();
+        } catch (err) {
+            Logger.info('SESSION_STORAGE_MIGRATION_FAILED', { message: (err && err.message) || String(err) });
+            // Only the owner clears the lock: a window that merely waited must not wipe the
+            // migrator's marker, or a third window would start a second migration.
+            if (acquired) {
+                try { await gs.update('deepseekAgent.sessionsMigrating', 0); } catch { /* best effort */ }
+            }
+            throw err; // activation must not continue in the old format
+        }
+    }
+
+    /** Re-run the migration after the user asked for another attempt. Throws on failure. */
+    async retryMigration() {
+        if (!this._disk) return;
+        try {
+            await this._migrateStorageIfNeeded();
+            await this._reconcileStorage();
+            this._startupError = null;
+        } catch (err) {
+            this._startupError = err;
+            throw err;
+        }
+    }
+
+    /**
+     * Startup reconciliation: a file with no index entry is an orphan (deleted), an index entry
+     * with no file is marked `missing` so the session opens empty instead of throwing.
+     */
+    async _reconcileStorage() {
+        if (!this._live) return;
+        try {
+            const files = new Set(await this._disk.list());
+            const index = this.all();
+            let touched = false;
+            for (const s of index) {
+                const has = files.has(s.id);
+                if (!has && !s.missing) { s.missing = true; touched = true; Logger.info('SESSION_FILE_MISSING', { id: s.id }); }
+                else if (has && s.missing) { delete s.missing; touched = true; }
+            }
+            for (const id of files) {
+                if (index.some((s) => s.id === id)) continue;
+                // A file with no index entry may be a session another window has just written:
+                // the design writes the file first and the index second. Only an orphan nobody
+                // has touched for a while is really orphaned.
+                const age = await this._disk.ageMs(id);
+                if (age === null || age < 10 * 60_000) continue;
+                await this._disk.remove(id);
+                Logger.info('SESSION_ORPHAN_REMOVED', { id, age_s: Math.round(age / 1000) });
+            }
+            if (touched) await this.set(index);
+        } catch (err) {
+            Logger.info('SESSION_RECONCILE_FAILED', { message: (err && err.message) || String(err) });
+        }
     }
 
     // ─── Session list broadcast ─────────────────────────────────────────────
@@ -302,6 +500,10 @@ class SessionStore {
 
     /** Return persisted API-format messages for cross-turn context restore. */
     loadApiMessages(sid) {
+        if (this._live) {
+            const p = this._disk.readSync(sid);
+            return _dropOrphanToolCallGroups(p.api);
+        }
         const s = this.all().find(x => x.id === sid);
         if (!s || !Array.isArray(s.apiMessages)) return [];
         // Self-heal legacy sessions: drop ANY orphan `assistant{tool_calls}`
@@ -316,6 +518,12 @@ class SessionStore {
     notePromptTokens(sid, n, estTokens) {
         const s = this.all().find(x => x.id === sid);
         if (!s) return;
+        // Deliberately no `set` here, and not a forgotten await: the calibration belongs to the
+        // turn that produced it, and `append` at the end of that same turn writes this very record,
+        // so a persisted turn always carries its measurement. A turn that dies before `append`
+        // takes its measurement with it — as it should, since its history is not persisted either.
+        // This rides on Memento returning the stored object itself rather than a copy; if that ever
+        // changes, the numbers lose their correction but no history is lost.
         // 0 clears both: after a compaction the recorded sizes describe a prompt
         // that no longer exists, and /context must not quote them.
         s.lastPromptTokens = Math.max(0, Number(n) || 0);
@@ -378,6 +586,12 @@ class SessionStore {
         } else if (!s.ws) {
             s.ws = this._getCurrentWs();
         }
+        this._hydrate(s);
+        if (!Array.isArray(s.messages)) s.messages = [];
+        const before = {
+            panel: s.messages.length,
+            api: Array.isArray(s.apiMessages) ? s.apiMessages.length : 0,
+        };
 
         const cfg = vscode.workspace.getConfiguration('deepseekAgent');
         const providers = require('../providers');
@@ -526,6 +740,21 @@ class SessionStore {
             if (sid === this.sessionId) this._post({ type: 'totals', totals: s.totals });
         }
 
+        if (this._live) {
+            const apiArr = Array.isArray(s.apiMessages) ? s.apiMessages : [];
+            const apiChanged = apiMessages !== undefined;
+            const trimmed = s.messages.length < before.panel
+                || (apiChanged && apiArr.length < before.api);
+            if (trimmed) {
+                await this._disk.rewrite(sid, { panel: s.messages, api: apiArr });
+            } else {
+                await this._disk.append(sid, {
+                    panel: s.messages.slice(before.panel),
+                    api: apiChanged ? apiArr.slice(before.api) : [],
+                });
+            }
+            delete s.missing; // the payload exists now, whatever the index said at startup
+        }
         await this.set(list);
         this.postList();
     }
@@ -536,6 +765,8 @@ class SessionStore {
         const list = this.all();
         const s = list.find(x => x.id === id);
         if (!s) return;
+        await this.preload(id);
+        this._hydrate(s);
         this.sessionId = s.id;
         // Opening a session "activates" it: lastOpenedAt is the first key
         // workspaceSession() sorts by, so the panel comes back to this one. It is
@@ -564,6 +795,7 @@ class SessionStore {
         let list = this.all().filter(x => x.id !== id);
         if (this.sessionId === id) this.sessionId = null;
         await this.set(list);
+        if (this._live) await this._disk.remove(id);
         this.postList();
         if (!this.sessionId) this._post({ type: 'sessionLoaded', id: null, messages: [] });
     }
@@ -572,8 +804,9 @@ class SessionStore {
         const list = this.all();
         const s = list.find(x => x.id === id);
         if (!s) return;
+        // updatedAt means "when the content changed" and drives the sidebar order; renaming is
+        // metadata, so it must not move the session up the list (see the storage brief).
         s.title = String(title || '').slice(0, 80) || s.title;
-        s.updatedAt = Date.now();
         await this.set(list);
         this.postList();
     }
@@ -585,6 +818,7 @@ class SessionStore {
         const list = this.all();
         const src = list.find(x => x.id === id);
         if (!src) return null;
+        this._hydrate(src);
         const clone = JSON.parse(JSON.stringify(src));
         // Use crypto.randomBytes for fork id rather than Math.random to satisfy
         // CodeQL js/insecure-randomness, though session ids are not security-critical.
@@ -603,6 +837,7 @@ class SessionStore {
         clone.pinned = false;
         delete clone.busy;
         list.unshift(clone);
+        if (this._live) await this._disk.copy(id, clone.id);
         await this.set(list);
         this.sessionId = clone.id;
         this._post({ type: 'sessionLoaded', id: clone.id, messages: clone.messages || [] });
@@ -650,6 +885,7 @@ class SessionStore {
     async archive(id) {
         const s = this.all().find(x => x.id === id);
         if (!s) return;
+        this._hydrate(s);
 
         let savedPath = null;
         try {

@@ -61,6 +61,8 @@ class ChatViewProvider {
         this._pendingEditsBySession = new Map();
 
         this._store = new SessionStore(context.globalState, {
+            // Heavy history goes to disk here; the Memento keeps the index (see session-storage.js).
+            dir:          context.globalStorageUri && context.globalStorageUri.fsPath,
             getCurrentWs: () => this._currentWs(),
             post:         (msg) => this._post(msg),
             getBusy:      (id)  => !!this._runs.get(id)?.busy,
@@ -74,6 +76,9 @@ class ChatViewProvider {
                 try { require('./wake-scheduler').cancelAll(id); } catch {}
             },
         });
+
+        // Warm the session this window will open, so the first turn reads memory instead of disk.
+        this._store.preloadActive();
 
         this._exec = new ToolExecutor(context, {
             postToRun: (run, msg) => this._runPost(run, msg),
@@ -102,6 +107,16 @@ class ChatViewProvider {
         // Wake-scheduler: declarative watchers fire autoResume() to wake suspended sessions.
         try { require('./wake-scheduler').attach(this); }
         catch (e) { Logger.info('WAKE_SCHEDULER_ATTACH_ERROR', { message: e.message }); }
+    }
+
+    /** Resolves once the store is usable — i.e. the v1 → v2 migration has finished. */
+    async ready() {
+        await this._store.ready();
+    }
+
+    /** Second attempt after the user asked for it; throws if it fails again. */
+    async retryMigration() {
+        await this._store.retryMigration();
     }
 
     /**

@@ -10,7 +10,7 @@ const { t, tf } = require('./utils/strings');
 const { registerInlineCompletionProvider } = require('./completion/provider');
 const { buildTime } = require('./utils/build-info');
 
-function activate(context) {
+async function activate(context) {
     Logger.init(context);
     Logger.info('ACTIVATE', {
         version: (context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || 'unknown',
@@ -72,6 +72,25 @@ function activate(context) {
     }
 
     const chatProvider = new ChatViewProvider(context);
+    // The v1 → v2 session migration must finish before anything can talk to the store: a turn
+    // that ran during it would write into the legacy blob, which the migration then replaces with
+    // the snapshot it took before that turn. Activation waits; the webview is registered below,
+    // so no user action can interleave.
+    try {
+        await chatProvider.ready();
+    } catch (err) {
+        const choice = await vscode.window.showErrorMessage(
+            'Deep Copilot could not move the session history to disk: '
+            + ((err && err.message) || String(err)),
+            'Retry', 'Show Log',
+        );
+        if (choice === 'Retry') {
+            await chatProvider.retryMigration();   // throws again → activation fails loudly
+        } else {
+            if (choice === 'Show Log') { try { Logger.getChannel()?.show?.(); } catch { /* no channel */ } }
+            throw err;
+        }
+    }
 
     // ─── Diff content provider for the pending-edits panel ─────────────────
     // URI shape:  deepcopilot-before:<basename>?sid=<sessionId>&p=<absPath>&t=<ts>

@@ -23,6 +23,8 @@ function makeStore(sessions, ws, storedOrder) {
         postList: () => {},
         _post: (m) => sent.push(m),
         _getBusy: (id) => host._busyId === id,
+        _hydrate: (x) => x,   // storage is out of scope here: the sliced load() only needs the call
+        preload: async () => {},
         _sent: sent,
     });
     return host;
