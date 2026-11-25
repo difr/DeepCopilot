@@ -117,8 +117,9 @@ const panel1 = [{ role: 'user', text: 'hi', ts: 1 }, { role: 'assistant', text: 
     {
         const dir = tempDir('store');
         const gs = fakeGs();
+        const posts = [];
         const store = new SessionStore(gs, {
-            dir, getCurrentWs: () => 'W', post: () => {}, getBusy: () => false, onDeleteRun: () => {},
+            dir, getCurrentWs: () => 'W', post: (m) => posts.push(m), getBusy: () => false, onDeleteRun: () => {},
         });
         await store._ready;
         const id = await store.ensure('hello');
@@ -131,7 +132,13 @@ const panel1 = [{ role: 'user', text: 'hi', ts: 1 }, { role: 'assistant', text: 
             && store.loadApiMessages(id)[0].role === 'user');
         const beforeUpdated = index[0].updatedAt;
         const beforeFile = fs.readFileSync(path.join(dir, 'sessions', id + '.ndjson'), 'utf8');
+        posts.length = 0;
         await store.rename(id, 'renamed');
+        const delta = posts.filter((m) => m.type === 'sessions').pop();
+        ok('a write refreshes the sidebar by itself', posts.some((m) => m.type === 'sessions'));
+        ok('and it sends only what changed', !!delta && !delta.full
+            && delta.changed.length === 1 && delta.changed[0].id === id,
+            JSON.stringify(delta && Object.keys(delta)));
         ok('rename does not touch the file', fs.readFileSync(path.join(dir, 'sessions', id + '.ndjson'), 'utf8') === beforeFile);
         ok('rename does not bump updatedAt', gs.get('deepseekAgent.sessions')[0].updatedAt === beforeUpdated);
         ok('rename lands in the index', gs.get('deepseekAgent.sessions')[0].title === 'renamed');

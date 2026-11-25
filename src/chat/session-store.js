@@ -29,8 +29,7 @@ const LEGACY_ONLY_FIELDS = new Set(['messages', 'apiMessages', 'archived']);
 // only needs the marker, not the machinery.
 const COMPACT_SUMMARY_MARKER = '<compact-summary>';
 
-function _isSummaryNode(m) {
-    return m && m.role === 'user' && typeof m.content === 'string'
+function _isSummaryNode(m) {    return m && m.role === 'user' && typeof m.content === 'string'
         && m.content.includes(COMPACT_SUMMARY_MARKER);
 }
 
@@ -183,6 +182,13 @@ function _dropOrphanToolCallGroups(msgs) {
     return out;
 }
 
+// Everything the sidebar shows about one session, folded into a string. Used to tell a changed
+// record from an unchanged one, so a turn can post one entry instead of the whole list.
+function _itemSig(i) {
+    return [i.id, i.updatedAt || 0, i.title || '', i.preview || '', i.msgCount || 0,
+        i.pinned ? 1 : 0, i.unread ? 1 : 0, i.busy ? 1 : 0, i.ws || '', i.model || '', i.mode || ''].join('|');
+}
+
 class SessionStore {
     /**
      * @param {vscode.Memento}  globalState
@@ -200,6 +206,9 @@ class SessionStore {
         this._getBusy    = getBusy;         // (id) => bool   (is that session's run busy?)
         this._onDeleteRun = onDeleteRun;    // (id) => void   (abort + remove from _runs)
         this.sessionId   = null;            // currently displayed session id (null = empty view)
+        this._postedItems = null;           // id → signature of the last list sent to the webview
+        this._postedActive = null;          // activeId of that same post
+        this._postedWs = null;              // workspace of that post: the sidebar filters by it
 
         // Disk mode: the heavy arrays live in one NDJSON file per session under `dir`; the
         // Memento keeps the index. Without `dir` (older tests, environments with no storage
@@ -250,7 +259,6 @@ class SessionStore {
             }
             if (touched) await this.set(list);
             await this._gs.update('deepseekAgent.archiveSemanticsV2Migrated', true);
-            if (touched) this.postList();
         } catch (err) {
             // Non-fatal: next launch will retry. Route through Logger so the
             // diagnostic respects deepseekAgent.enableDebugLog and lands in
@@ -276,6 +284,9 @@ class SessionStore {
         // Disk mode keeps only the index here; the arrays are already in the payload file.
         const out = this._live ? list.map((s) => this._indexEntry(s)) : list;
         await this._gs.update('deepseekAgent.sessions', out);
+        // Single notification point: every index write goes through `set`, so no mutator can
+        // forget to refresh the sidebar and no caller has to remember the order.
+        this.postList();
     }
 
     /** One index record: metadata only, unknown fields reported and dropped. */
@@ -387,7 +398,6 @@ class SessionStore {
             await gs.update('deepseekAgent.sessionsMigrating', 0);
             this._migrated = true;
             Logger.info('SESSION_STORAGE_MIGRATED', { sessions: index.length });
-            this.postList();
         } catch (err) {
             Logger.info('SESSION_STORAGE_MIGRATION_FAILED', { message: (err && err.message) || String(err) });
             // Only the owner clears the lock: a window that merely waited must not wipe the
@@ -445,19 +455,43 @@ class SessionStore {
 
     // ─── Session list broadcast ─────────────────────────────────────────────
 
-    postList() {
-        this._post({
-            type: 'sessions',
-            currentWs: this._getCurrentWs(),
-            items: this.all().filter(s => !s.archived).map(s => ({
-                id: s.id, title: s.title, preview: s.preview, msgCount: s.msgCount,
-                model: s.model, mode: s.mode, ws: s.ws || '',
-                createdAt: s.createdAt, updatedAt: s.updatedAt,
-                busy: this._getBusy(s.id),
-                pinned: !!s.pinned, unread: !!s.unread,
-            })),
-            activeId: this.sessionId,
-        });
+    postList(forceFull) {
+        const items = this.all().filter(s => !s.archived).map(s => ({
+            id: s.id, title: s.title, preview: s.preview, msgCount: s.msgCount,
+            model: s.model, mode: s.mode, ws: s.ws || '',
+            createdAt: s.createdAt, updatedAt: s.updatedAt,
+            busy: this._getBusy(s.id),
+            pinned: !!s.pinned, unread: !!s.unread,
+        }));
+        const activeId = this.sessionId;
+
+        // A full list is sent once, when the webview asks for it, and after that only what
+        // changed. A turn touches one record; posting all of them every turn is what made a big
+        // history expensive, not the rendering.
+        if (forceFull || !this._postedItems) {
+            this._postedItems = new Map(items.map((i) => [i.id, _itemSig(i)]));
+            this._postedActive = activeId;
+            this._postedWs = this._getCurrentWs();
+            this._post({ type: 'sessions', full: true, currentWs: this._getCurrentWs(), items, activeId });
+            return;
+        }
+
+        const changed = [];
+        const seen = new Set();
+        for (const it of items) {
+            seen.add(it.id);
+            const sig = _itemSig(it);
+            if (this._postedItems.get(it.id) !== sig) { changed.push(it); this._postedItems.set(it.id, sig); }
+        }
+        const removed = [];
+        for (const id of Array.from(this._postedItems.keys())) {
+            if (!seen.has(id)) { removed.push(id); this._postedItems.delete(id); }
+        }
+        const ws = this._getCurrentWs();
+        if (!changed.length && !removed.length && this._postedActive === activeId && this._postedWs === ws) return;
+        this._postedActive = activeId;
+        this._postedWs = ws;
+        this._post({ type: 'sessions', currentWs: ws, changed, removed, activeId });
     }
 
     // ─── Active session per workspace ───────────────────────────────────────
@@ -494,7 +528,6 @@ class SessionStore {
         });
         this.sessionId = id;
         await this.set(list);
-        this.postList();
         return id;
     }
 
@@ -756,7 +789,6 @@ class SessionStore {
             delete s.missing; // the payload exists now, whatever the index said at startup
         }
         await this.set(list);
-        this.postList();
     }
 
     // ─── Session commands (webview → extension) ─────────────────────────────
@@ -780,7 +812,6 @@ class SessionStore {
         // source for that, so no caller needs to pass it in.
         const busy = typeof this._getBusy === 'function' && !!this._getBusy(s.id);
         this._post({ type: 'sessionLoaded', id: s.id, messages: s.messages || [], busy, totals: s.totals || null });
-        this.postList();
         return id;
     }
 
@@ -796,7 +827,6 @@ class SessionStore {
         if (this.sessionId === id) this.sessionId = null;
         await this.set(list);
         if (this._live) await this._disk.remove(id);
-        this.postList();
         if (!this.sessionId) this._post({ type: 'sessionLoaded', id: null, messages: [] });
     }
 
@@ -808,7 +838,6 @@ class SessionStore {
         // metadata, so it must not move the session up the list (see the storage brief).
         s.title = String(title || '').slice(0, 80) || s.title;
         await this.set(list);
-        this.postList();
     }
 
     // Issue #142 P3-5: deep-clone an existing session under a new id.  The
@@ -838,10 +867,9 @@ class SessionStore {
         delete clone.busy;
         list.unshift(clone);
         if (this._live) await this._disk.copy(id, clone.id);
+        this.sessionId = clone.id;   // set before the write, so the list post carries the new active id
         await this.set(list);
-        this.sessionId = clone.id;
         this._post({ type: 'sessionLoaded', id: clone.id, messages: clone.messages || [] });
-        this.postList();
         return clone.id;
     }
 
@@ -851,7 +879,6 @@ class SessionStore {
         if (!s) return;
         s.pinned = !s.pinned;
         await this.set(list);
-        this.postList();
     }
 
     async unread(id) {
@@ -860,7 +887,6 @@ class SessionStore {
         if (!s) return;
         s.unread = !s.unread;
         await this.set(list);
-        this.postList();
     }
 
     /**
@@ -980,7 +1006,6 @@ class SessionStore {
         s.title = title;
         s.updatedAt = Date.now();
         await this.set(list);
-        this.postList();
     }
 
     /** Fire a tiny non-streaming API call to get a short (≤ TITLE_MAX_CHARS) session title. */

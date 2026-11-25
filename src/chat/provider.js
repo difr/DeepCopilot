@@ -80,6 +80,12 @@ class ChatViewProvider {
         // Warm the session this window will open, so the first turn reads memory instead of disk.
         this._store.preloadActive();
 
+        // Switching folders changes which sessions the sidebar is supposed to show. Nothing else
+        // would post at that moment, and the delta guard would drop a no-op post anyway.
+        this._context.subscriptions.push(
+            vscode.workspace.onDidChangeWorkspaceFolders(() => this._store.postList()),
+        );
+
         this._exec = new ToolExecutor(context, {
             postToRun: (run, msg) => this._runPost(run, msg),
             post:      (msg)      => this._post(msg),
@@ -327,6 +333,9 @@ class ChatViewProvider {
                     const mName = require('../providers').resolveModel(provider, str(cfg.get('defaultModel')));
                     this._post({ type: 'pricingMode', mode: getPricingMode(mName) });
                 } catch { /* decorative: a pricing lookup must not break startup */ }
+                // The webview boots with an empty list, so its first list message must be the
+                // whole thing; later ones are deltas against it.
+                this._store.postList(true);
                 if (!this._store.sessionId) {
                     try {
                         // Open the session of THIS workspace: the last one activated
@@ -380,7 +389,7 @@ class ChatViewProvider {
                 break;
             }
             case 'balanceRefresh': this._refreshBalance(true); break;
-            case 'sessionList':    this._store.postList(); break;
+            case 'sessionList':    this._store.postList(true); break;
             case 'sessionLoad': {
                 await this._loadSession(msg.id);
                 // The ring describes a session, not the panel: without this the

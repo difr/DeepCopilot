@@ -332,6 +332,7 @@
   var _editPendingIdx = -1; // index of msgU being edited, set before postMessage
   var sess = { tokens:0, completion:0, cost:0, cacheHit:0, promptTotal:0, turns:0 };
   var sessions = [], activeSessionId = null, currentWs = "";
+  var showAllSessions = false, SESSION_LIMIT = 10;
   /* Smart scroll: only auto-stick to bottom when user is at/near bottom; otherwise leave alone. */
   var stick = true;
   var jumpBtn = document.createElement("button");
@@ -3643,8 +3644,18 @@
       if (thk && thk.parentNode === msgs) msgs.insertBefore(_sn, thk); else msgs.appendChild(_sn);
       ascroll();
     } else if (m.type === "sessions"){
-      sessions = m.items || []; activeSessionId = m.activeId || null;
       if (typeof m.currentWs === "string") currentWs = m.currentWs;
+      if (m.full || !Array.isArray(m.changed)) {
+        sessions = Array.isArray(m.items) ? m.items : [];
+      } else {
+        /* A delta: one entry per session that actually changed since the last post. */
+        var byId = Object.create(null);
+        sessions.forEach(function(s){ byId[s.id] = s; });
+        (m.removed || []).forEach(function(id){ delete byId[id]; });
+        (m.changed || []).forEach(function(s){ byId[s.id] = s; });
+        sessions = Object.keys(byId).map(function(k){ return byId[k]; });
+      }
+      activeSessionId = m.activeId || null;
       renderSessions();
     } else if (m.type === "replayStart"){
       /* Issue #143: extension is about to flood us with buffered events
@@ -3877,6 +3888,8 @@
     if (!list.length){ dlist.innerHTML = '<div class="empty">' + (q ? "No matches" : (scopeMode==="ws" ? "No sessions in this workspace" : "No sessions")) + '</div>'; return; }
     // Pinned first, then by time
     list.sort(function(a,b){ return (b.pinned?1:0)-(a.pinned?1:0) || (b.updatedAt||0)-(a.updatedAt||0); });
+    var total = list.length;
+    if (!showAllSessions && total > SESSION_LIMIT) list = list.slice(0, SESSION_LIMIT);
     var html = "", lastBucket = "";
     list.forEach(function(s){
       var b = s.pinned ? "📌 Pinned" : dayBucket(s.updatedAt || s.createdAt || 0);
@@ -3902,6 +3915,14 @@
       '</div>';
     });
     dlist.innerHTML = html;
+    if (!showAllSessions && total > SESSION_LIMIT) {
+      var more = document.createElement("div");
+      more.className = "grp si-more";
+      more.textContent = "Show all (" + total + ")";
+      more.style.cursor = "pointer";
+      more.addEventListener("click", function(){ showAllSessions = true; renderSessions(); });
+      dlist.appendChild(more);
+    }
   }
   if (dsearch) dsearch.addEventListener("input", renderSessions);
   // ── Inline rename ─────────────────────────────────────────────────────
