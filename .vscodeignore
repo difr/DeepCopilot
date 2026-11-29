@@ -5,6 +5,9 @@
 .github/**
 .deep-copilot/**
 **/.git/**
+# Workspace-local editor/terminal settings (e.g. Terminal Keeper sessions) and personal notes
+.vscode/**
+todo.txt
 
 # Package output / logs
 *.vsix

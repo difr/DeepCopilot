@@ -10,13 +10,13 @@
 
 <p align="center">
   <a href="https://code.visualstudio.com/"><img src="https://img.shields.io/badge/VS%20Code-%E2%89%A51.95.0-blue" alt="VS Code"/></a>
-  <a href="https://github.com/ZhouChaunge/DeepCopilot/releases"><img src="https://img.shields.io/github/v/release/ZhouChaunge/DeepCopilot?label=version&color=success" alt="Version"/></a>
-  <a href="https://github.com/ZhouChaunge/DeepCopilot/stargazers"><img src="https://img.shields.io/github/stars/ZhouChaunge/DeepCopilot?style=flat&color=yellow" alt="GitHub stars"/></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=ZhouChaunge.deep-copilot"><img src="https://img.shields.io/visual-studio-marketplace/i/ZhouChaunge.deep-copilot?label=installs&color=brightgreen" alt="VS Marketplace Installs"/></a>
+  <a href="https://github.com/difr/DeepCopilot/releases"><img src="https://img.shields.io/github/v/release/difr/DeepCopilot?label=version&color=success" alt="Version"/></a>
+  <a href="https://github.com/difr/DeepCopilot/stargazers"><img src="https://img.shields.io/github/stars/difr/DeepCopilot?style=flat&color=yellow" alt="GitHub stars"/></a>
+  <a href="https://github.com/difr/DeepCopilot/releases"><img src="https://img.shields.io/github/downloads/difr/DeepCopilot/total?label=downloads&color=brightgreen" alt="Downloads"/></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"/></a>
 </p>
 
-> Deep Copilot is a VS Code extension that provides LLM-based conversational coding assistance through the sidebar. It interacts with models via the DeepSeek API (OpenAI-compatible protocol), supporting tool calls for file read/write, code search, and shell command execution — all streamed in real time. The extension has no runtime npm dependencies and is built on the VS Code Extension API and Node.js built-ins; no additional service deployment is required.
+> Deep Copilot is a VS Code extension that provides LLM-based conversational coding assistance through the sidebar. It interacts with models via the DeepSeek API (OpenAI-compatible protocol), supporting tool calls for file read/write, code search, and shell command execution — all streamed in real time. The bundle ships with its own dependencies (the OpenAI and Anthropic SDKs, `iconv-lite`), so there is nothing to deploy: the extension host runs it as it is.
 
 ---
 
@@ -33,8 +33,6 @@ You only need the following keys to get started — at minimum just the first on
 1. After installing, click the 🐋 icon in the activity bar to open the Deep Copilot panel
 2. Click the 🔑 button in the **bottom-right** of the panel → paste your **DeepSeek API Key** → save
 3. Web search uses that same key: DeepSeek Search while it answers, with DuckDuckGo and Bing as free fallbacks. Choose the backend with the `webSearchProvider` setting
-
-> China users: if `api.deepseek.com` is slow, set Base URL to `https://api.deepseeki.com` in the 🔑 dialog.
 
 ---
 
@@ -53,7 +51,6 @@ You only need the following keys to get started — at minimum just the first on
 - [🔧 Troubleshooting](#-troubleshooting)
 - [📜 Changelog](#-changelog)
 - [📄 License](#-license)
-- [⭐ Star History](#-star-history)
 
 ---
 
@@ -80,32 +77,37 @@ You only need the following keys to get started — at minimum just the first on
 | **Auto-grow input** — textarea grows with content, GH Copilot style |
 | **Approval modes**: Manual / Auto-Edit / Autopilot / Read-Only |
 | **Cost telemetry** in CNY shown in the footer |
-| **Slash commands** (`/explain`, `/fix`, `/tests` …), **`@` file refs** and **`#` context refs** — pick `#file`, `#selection`, `#editor`, `#problems`, `#changes`, `#terminal`, `#symbol:Foo`, `#fetch:URL` from the input |
+| **Slash commands** (`/explain`, `/fix`, `/doc`, `/refactor`, `/context`, `/compact`, `/fork`, `/clear`, `/skills` …), **`@` file refs** and **`#` context refs** — pick `#file`, `#selection`, `#editor`, `#problems`, `#changes`, `#terminal`, `#symbol:Foo`, `#fetch:URL` from the input |
 | **Smart code-block actions**: Run in terminal · Insert · Copy · Fold long blocks |
 | **English-only UI** — every user-visible string lives in `src/utils/strings.js` |
-| **Skills system** — define reusable SKILL.md packs in `~/.deepcopilot/skills` (or `~/.claude/skills`, `~/.copilot/skills`); YAML frontmatter for workspace gating, invoke via `/skill` or the model's `skill_invoke` tool |
+| **Skills system** — define reusable SKILL.md packs in `~/.deepcopilot/skills` (or `~/.claude/skills`, `~/.copilot/skills`); YAML frontmatter for workspace gating, `argument-hint`, `source`/`trust`; pick via `/skills` (inserts `/skill:` and lists workspace-applicable skills) or type `/skill:<name> [question]`, or let the model call `skill_invoke`; the staged chip shows `skill:<name>`, its `argument-hint` becomes the input placeholder, and the sent bubble keeps a `skill:<name>` badge across reloads |
 | **Inline FIM completions** — DeepSeek ghost-text suggestions as you type; `Tab` to accept; off by default (`deepCopilot.inlineCompletion.enable`) |
 | **Plan mode** — a turn that investigates and ends with a reviewable plan in `.deep-copilot/plans/`, no code edits |
 | **Ecosystem AI-rule discovery** — auto-injects `DEEPCOPILOT.md`, `.github/copilot-instructions.md`, `AGENTS.md`, `.cursor/rules/*.mdc`, `CLAUDE.md` |
-| **Context window management** *(new in 0.41.0)* — structure-aware truncation, per-file dedup, rolling summary; `/compact [focus]` force-compacts, `/context` opens a token breakdown, `/fork [name]` branches a new session from any message |
-| **Footer context ring** *(new in 0.41.0)* — ring indicator next to the footer ramps green → yellow → orange → red across 60 / 85 / 100% thresholds; click to open the same breakdown as `/context` |
-| **Archive = pure export** *(updated in 0.41.6)* — "Archive" now writes a Markdown snapshot under `.deep-copilot/archives/` and **leaves the session alone**; old soft-hidden sessions are auto-unarchived on first launch |
-| **Watchdog turns stay on duty** *(new in 0.41.6)* — when the agent monitors a long-running background job (training, build, dev server) via `read_terminal`, the turn refuses to end until the job finishes or the 4 h per-turn budget elapses |
+| **Context window management** — compaction drops the head of the history and asks the model for an eight-section checkpoint, replaying the turn's own request so the prompt cache still matches; `/compact [focus]`, `/context` and `/fork [name]` are the manual levers |
+| **Footer context ring** — green, amber past 65 %, red past 85 %; an estimate is marked `~` in the tooltip, and a click opens the same breakdown as `/context` |
+| **Background jobs** — `run_shell_bg` keeps the turn alive while a build or a server runs; a long wait can hand the turn back with `watch` + `yield_turn` and resumes by itself when the job ends |
+| **Ask panel** — the model can end a reply with questions (the prompt asks for at most five); the answers are collected into the composer, where they can be edited before sending |
+| **Quote to composer** — select text in a reply, right-click → Quote, and it lands above your draft as a `>` block |
+| **Confirmations in the chat** — destructive shell commands ask on a card with `Allow once`, `Allow for session` and a red `Deny`; thirty seconds without an answer counts as denied; a potentially destructive command also plays a short system warning sound, independent of notifications and window focus |
+| **Desktop notifications** — a short sound when a turn ends in an unfocused window, plus Windows toasts for a finished turn or a waiting confirmation while the VS Code window is minimised (or hidden); a potentially destructive confirmation always plays a warning sound; toggle with the bell next to Fast thinking (`deepseekAgent.notifyOnTurnEnd`) |
 
 ---
 
 ## 🚀 Quick Start
 
-### Option 1 — VS Code Marketplace
+### Option 1 — Upstream Marketplace build
 
-1. Open VS Code → Extensions (`Ctrl/Cmd+Shift+X`) → Search **Deep Copilot** → Install.
+The Marketplace listing `ZhouChaunge.deep-copilot` is the upstream original, without this fork's
+changes. Install it only if that is what you want; everything below describes the `difred` fork.
 
-### Option 2 — Install the prebuilt VSIX
+### Option 2 — This fork, from Releases
+
+Download `deep-copilot-difred-<version>.vsix` from
+[Releases](https://github.com/difr/DeepCopilot/releases), then:
 
 ```bash
-# https://github.com/ZhouChaunge/DeepCopilot/releases
-
-code --install-extension deep-copilot-0.41.6.vsix
+code --install-extension deep-copilot-difred-<version>.vsix
 ```
 
 Or in VS Code: **Extensions** view → `⋯` menu → **Install from VSIX...** and pick the file.
@@ -124,7 +126,7 @@ Or in VS Code: **Extensions** view → `⋯` menu → **Install from VSIX...** a
 
 | Tool | Version | Note |
 | --- | --- | --- |
-| **Node.js** | ≥ 18 | esbuild + vsce |
+| **Node.js** | ≥ 20 | esbuild + vsce (vsce itself requires 20) |
 | **npm** | ≥ 9 | comes with Node |
 | **VS Code** | ≥ 1.95 | extension host |
 | **Git** | any | optional, to clone |
@@ -133,23 +135,24 @@ Or in VS Code: **Extensions** view → `⋯` menu → **Install from VSIX...** a
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/ZhouChaunge/DeepCopilot.git
+git clone https://github.com/difr/DeepCopilot.git
 cd DeepCopilot
 
 # 2. Install dependencies
-#    (only devDependencies: esbuild + vsce + @types — runtime is pure VS Code API)
+#    (devDependencies only: esbuild, vsce, eslint, katex, dompurify, codicons, @types,
+#     and danger for CI; the three runtime packages are bundled into out/extension.js)
 npm install
 
 # 3. Build the bundle
 npm run build
-# -> outputs out/extension.js (~105 KB minified)
+# -> outputs out/extension.js (~1.2 MB minified, dependencies included)
 
 # 4. Package as VSIX
 npm run package
-# -> outputs deep-copilot-0.41.6.vsix
+# -> outputs release/deep-copilot-difred-<version>.vsix
 
 # 5. Install locally
-code --install-extension deep-copilot-0.41.6.vsix --force
+code --install-extension release/deep-copilot-difred-<version>.vsix --force
 ```
 
 ### Watch mode
@@ -191,6 +194,7 @@ Chat, tool and shell settings live under the `deepseekAgent.*` namespace in
 | `deepseekAgent.subAgentModel` | *(empty → provider `subAgentModel`)* | Model used by `spawn_agent` sub-agents |
 | `deepseekAgent.approvalMode` | `manual` | Tool approval policy for `write_file` / `run_shell` |
 | `deepseekAgent.fastThinking` | `false` | Fold reasoning (Thinking) sections while a turn runs: they appear collapsed and their text is not rendered per delta. Click a section to expand it |
+| `deepseekAgent.notifyOnTurnEnd` | `true` | Show Windows notifications while the VS Code window is not focused: a short sound when a turn ends (a visible window gets the sound only), and a toast when the window is minimised (a turn finished or a confirmation is waiting); also toggled by the bell next to Fast thinking |
 | `deepseekAgent.interactionMode` | `agent` | `agent` (full tools) / `plan` (investigation and a reviewable plan, no code edits) |
 | `deepseekAgent.autoApproveTools` | `[]` | Tool names to always auto-approve |
 | `deepseekAgent.denyTools` | `[]` | Tool names to always deny |
@@ -247,6 +251,7 @@ Inline (ghost-text) completions have their own namespace:
 | `Enter` | Send message |
 | `Shift+Enter` | Newline |
 | `Esc` | Stop generation |
+| `Ctrl/Cmd+F` | Find in the current chat (native webview find widget) |
 | `Ctrl/Cmd+K` | Clear current chat |
 | `↑` / `↓` (empty input) | Recall prompt history |
 | `↑` / `↓` (slash menu open) | Navigate suggestions |
@@ -342,7 +347,7 @@ Deep Copilot exposes a small, deliberately-minimal tool set to the model:
 
 ### Key design points
 
-- **No backend.** Everything runs inside the VS Code extension host. The single bundle `out/extension.js` is roughly 105 KB minified.
+- **No backend.** Everything runs inside the VS Code extension host. The single bundle `out/extension.js` is roughly 1.2 MB minified, dependencies included.
 - **Per-session run map.** `provider._runs: Map<sessionId, Run>` lets you switch sessions while a task is running; the run keeps producing events that get buffered and replayed when you return.
 - **Streaming via SSE.** `src/api/deepseek.js` parses `data:` frames and forwards `delta`, `reasoning`, `tool_calls`, `usage` to the provider.
 - **Auto-compaction.** History grows to `compactMaxMessages` and is compacted back to `compactKeepTail`, leaving the recent tail byte-identical so the provider's prefix cache stays warm. The token trigger compares the expected prompt size (the reported fact plus the growth since it, in provider units) against the budget — never a raw character estimate. A count-only fire has no token pressure to satisfy, so it takes `compactKeepTail / compactMaxMessages` of the current size as its budget, and both triggers then shrink to the same share. The panel keeps that summary as a card — the number of turns folded into it, plus the body itself, collapsed — and drops every turn older than it, so the visible history and the context the model receives stay in step.
@@ -404,7 +409,7 @@ Deep Copilot exposes a small, deliberately-minimal tool set to the model:
 ### Run the dev host
 
 ```bash
-git clone https://github.com/ZhouChaunge/DeepCopilot.git
+git clone https://github.com/difr/DeepCopilot.git
 cd DeepCopilot
 npm install
 code .
@@ -473,7 +478,7 @@ The hook's stdout/stderr is appended to the tool result so the model can react �
 | 401 / 403 errors | Key invalid or revoked — regenerate at platform.deepseek.com |
 | 402 errors | Account out of balance — top up |
 | 429 errors | Rate-limited; retry button is shown on the error card |
-| Connection timeouts in mainland China | Switch base URL to `https://api.deepseeki.com` |
+| Connection timeouts in mainland China | Check your proxy or VPN. There is no separate DeepSeek host for China — never point the Base URL at a look-alike domain |
 | UI still shows "Thinking..." | Old VSIX still installed — install the new one with `--force` |
 | Tools not being called | You may be in `Ask` mode — switch to `Agent` in the header |
 | Hangs mid-task | Click ⏹ Stop or press `Esc`; check Debug Log |
@@ -506,6 +511,10 @@ To undo: `reg delete "HKCU\Software\Classes\vscode" /f`.
 
 <details>
 <summary>Click to expand full changelog</summary>
+
+> The list below is upstream history up to 0.41.6. This fork's releases start at 1.0.0 and are
+> described in [`release/`](./release) — one Markdown file per version, the same text the GitHub
+> release is built from.
 
 ### v0.41.6 — Archive as pure export · Watchdog turns stay on duty
 
@@ -627,7 +636,7 @@ To undo: `reg delete "HKCU\Software\Classes\vscode" /f`.
 
 - Stop + Esc, blinking cursor, progress bar, code blocks with Run/Insert/Copy, syntax highlight, fold, hover bar, slash-commands, `@` refs, prompt history, bilingual error cards.
 
-> Full history: see [git log](https://github.com/ZhouChaunge/DeepCopilot/commits/main) and [Releases](https://github.com/ZhouChaunge/DeepCopilot/releases).
+> Full history: see [git log](https://github.com/difr/DeepCopilot/commits/main) and [Releases](https://github.com/difr/DeepCopilot/releases).
 </details>
 
 ---
@@ -635,21 +644,6 @@ To undo: `reg delete "HKCU\Software\Classes\vscode" /f`.
 ## 📄 License
 
 MIT © [ZhouChaunge](https://github.com/ZhouChaunge). See [LICENSE](./LICENSE).
-
----
-
-## ⭐ Star History
-
-<a href="https://www.star-history.com/#ZhouChaunge/DeepCopilot&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)"
-            srcset="https://api.star-history.com/svg?repos=ZhouChaunge/DeepCopilot&type=Date&theme=dark&legend=top-left&_=20260518" />
-    <source media="(prefers-color-scheme: light)"
-            srcset="https://api.star-history.com/svg?repos=ZhouChaunge/DeepCopilot&type=Date&legend=top-left&_=20260518" />
-    <img alt="Deep Copilot Star History"
-         src="https://api.star-history.com/svg?repos=ZhouChaunge/DeepCopilot&type=Date&legend=top-left&_=20260518" />
-  </picture>
-</a>
 
 ---
 
