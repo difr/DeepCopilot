@@ -25,6 +25,8 @@ function makeProvider(runs, activeSid) {
         _runs: runs,
         _store: store,
         _post: (m) => sent.push(m),
+        // `_loadSession` reports the opened session's pending edits; this stand is about replay.
+        _pendingItems: () => [],
         _sent: sent,
         _loaded: () => store.loaded,
     });

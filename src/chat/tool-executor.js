@@ -20,6 +20,7 @@ const { str, arr } = require('../utils/settings');
 const { runHooks }     = require('../hooks');
 const { mcpManager }   = require('../mcp');
 const { lineDiffStats } = require('./diff-utils');
+const { serializePendingMap } = require('./pending-edits');
 const { capForModel }     = require('../tools/utils');
 
 const {
@@ -453,7 +454,7 @@ class ToolExecutor {
             entry.status      = 'pending';
             entry.updatedAt   = Date.now();
         }
-        this._postToRun(run, { type: 'pendingEdits', items: this.serializePendingEdits(run) });
+        this._postToRun(run, { type: 'pendingEdits', sid: run.sessionId, items: this.serializePendingEdits(run) });
     }
 
     /* A row that never received a result is the snapshot of an attempt that changed nothing — the
@@ -474,31 +475,12 @@ class ToolExecutor {
     _dropPendingEdits(run, name, args) {
         if (!run || !run.pendingEdits) return;
         const changed = this._dropSnapshotRows(run, this._collectEditPaths(name, args));
-        if (changed) this._postToRun(run, { type: 'pendingEdits', items: this.serializePendingEdits(run) });
+        if (changed) this._postToRun(run, { type: 'pendingEdits', sid: run.sessionId, items: this.serializePendingEdits(run) });
     }
 
     /** Trim the in-memory map down to the wire-safe shape for the webview. */
     serializePendingEdits(run) {
-        if (!run || !run.pendingEdits) return [];
-        const out = [];
-        for (const [abs, e] of run.pendingEdits) {
-            if (e.status !== 'pending') continue;
-            out.push({
-                path:        abs,
-                rel:         e.rel,
-                tool:        e.tool,
-                added:       e.added,
-                removed:     e.removed,
-                isNew:       !!e.isNew,
-                isDelete:    !!e.isDelete,
-                binary:      !!e.binary,
-                approximate: !!e.approximate,
-                updatedAt:   e.updatedAt,
-            });
-        }
-        // Most recent first — matches the order a user expects to review.
-        out.sort((a, b) => b.updatedAt - a.updatedAt);
-        return out;
+        return serializePendingMap(run && run.pendingEdits);
     }
 
     // ─── Post-edit diagnostics ───────────────────────────────────────────────
@@ -674,10 +656,13 @@ class ToolExecutor {
            keep a row for a file nothing touched — including a phantom deletion for a path that
            never existed. Drop those rows before anything else reads them. */
         const patchAppliedNothing = name === 'apply_patch' && !/^\s*✓ /m.test(patchReport);
-        if (patchAppliedNothing) {
+        /* A failed write leaves the snapshot it took before dispatch: without this the panel keeps
+           a phantom row (0/0) for a file the tool never touched. */
+        const writeFailed = isWriteTool && typeof result === 'string' && result.startsWith('Error');
+        if (patchAppliedNothing || writeFailed) {
             try { this._dropPendingEdits(run, name, args); } catch { /* panel only */ }
         }
-        if (!patchAppliedNothing && typeof result === 'string' && !result.startsWith('Error') && isWriteTool) {
+        if (!patchAppliedNothing && !writeFailed && typeof result === 'string' && !result.startsWith('Error') && isWriteTool) {
             // Update the pending-edits panel with the latest after-state.
             try { this.recordEditResult(run, name, args, patchReport); }
             catch (e) { Logger.info('PENDING_EDIT_RECORD_ERROR', { message: e.message }); }
@@ -858,7 +843,7 @@ class ToolExecutor {
         run.turnSnapshots.clear();
         if (run.pendingEdits) {
             run.pendingEdits.clear();
-            this._postToRun(run, { type: 'pendingEdits', items: [] });
+            this._postToRun(run, { type: 'pendingEdits', sid: run.sessionId, items: [] });
         }
         let msg = `Reverted ${reverted.length} file(s) to pre-turn state: ${reverted.join(', ')}`;
         if (failed.length) msg += `\nFailed to revert: ${failed.join('; ')}`;

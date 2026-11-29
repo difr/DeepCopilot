@@ -23,6 +23,7 @@ const { buildTime } = require('../utils/build-info');
 const { mcpManager }       = require('../mcp');
 
 const { SessionStore, _editTargetIndex, _userPromptIndices, _editDroppedTurns } = require('./session-store');
+const { serializePendingMap } = require('./pending-edits');
 
 /**
  * Model-written session titles and a user-typed subject are interpolated into a prompt template
@@ -438,10 +439,10 @@ class ChatViewProvider {
             }
 
             // ─── Pending edits panel (Copilot-style review of agent writes) ───
-            case 'keepEdit':        this._handlePendingEdit('keep',    msg.path); break;
-            case 'keepAllEdits':    this._handlePendingEdit('keepAll'); break;
-            case 'discardEdit':     this._handlePendingEdit('discard', msg.path); break;
-            case 'discardAllEdits': this._handlePendingEdit('discardAll'); break;
+            case 'keepEdit':        this._handlePendingEdit('keep',    msg.path, msg.sid); break;
+            case 'keepAllEdits':    this._handlePendingEdit('keepAll', undefined, msg.sid); break;
+            case 'discardEdit':     this._handlePendingEdit('discard', msg.path, msg.sid); break;
+            case 'discardAllEdits': this._handlePendingEdit('discardAll', undefined, msg.sid); break;
             case 'openEditDiff':    await this._handleOpenEditDiff(msg.path); break;
 
             case 'setInteractionMode': {
@@ -820,6 +821,9 @@ class ChatViewProvider {
         // The store derives the busy flag from that same run map itself.
         const run = this._runs.get(id);
         await this._store.load(id);
+        // The panel shows the session that is open: stale items from the previous one would be
+        // discarded against the wrong map.
+        this._post({ type: 'pendingEdits', sid: id, items: this._pendingItems(id) });
         if (!run || !run.events.length) return;
         // Issue #143: defer event replay to the next macrotask so the webview
         // has time to paint the rebuilt session history BEFORE the buffered
@@ -1935,11 +1939,13 @@ class ChatViewProvider {
      *  - 'discard'     : restore the snapshotted `before` content on disk and drop.
      *  - 'discardAll'  : discard every pending entry.
      */
-    _handlePendingEdit(action, targetPath) {
-        const sid = this._store.sessionId;
-        const pending = this._pendingFor(sid);
+    _handlePendingEdit(action, targetPath, sid) {
+        // The panel can outlive a session switch: act on the session it was built for, not on
+        // whatever happens to be active when the button is clicked.
+        const session = sid || this._store.sessionId;
+        const pending = this._pendingFor(session);
         if (!pending || pending.size === 0) {
-            this._post({ type: 'pendingEdits', items: [] });
+            this._post({ type: 'pendingEdits', sid: session, items: [] });
             return;
         }
         const matches = (abs) => {
@@ -1979,19 +1985,12 @@ class ChatViewProvider {
         }
         // Build the post payload from the session map directly so it works
         // even when no run is active.
-        const items = [];
-        for (const [abs, e] of pending) {
-            if (e.status !== 'pending') continue;
-            items.push({
-                path: abs, rel: e.rel, tool: e.tool,
-                added: e.added, removed: e.removed,
-                isNew: !!e.isNew, isDelete: !!e.isDelete,
-                binary: !!e.binary, approximate: !!e.approximate,
-                updatedAt: e.updatedAt,
-            });
-        }
-        items.sort((a, b) => b.updatedAt - a.updatedAt);
-        this._post({ type: 'pendingEdits', items });
+        this._post({ type: 'pendingEdits', sid: session, items: this._pendingItems(session) });
+    }
+
+    /** The panel payload for one session: pending entries, newest first. */
+    _pendingItems(sid) {
+        return serializePendingMap(this._pendingFor(sid));
     }
 
     /**

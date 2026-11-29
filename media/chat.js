@@ -2048,6 +2048,7 @@
 
   // ─── Pending-edits panel (Copilot-style review of agent writes) ─────────
   var _peWired = false;
+  var peSid = null;   // the session the visible list belongs to
   function _wirePendingEdits(){
     if (_peWired) return;
     var panel = document.getElementById('pending-edits-panel');
@@ -2055,15 +2056,16 @@
     _peWired = true;
     var keepAll    = document.getElementById('pe-keep-all');
     var discardAll = document.getElementById('pe-discard-all');
-    if (keepAll)    keepAll.addEventListener('click',    function(){ vscode.postMessage({ type: 'keepAllEdits' }); });
-    if (discardAll) discardAll.addEventListener('click', function(){ vscode.postMessage({ type: 'discardAllEdits' }); });
+    if (keepAll)    keepAll.addEventListener('click',    function(){ vscode.postMessage({ type: 'keepAllEdits', sid: peSid }); });
+    if (discardAll) discardAll.addEventListener('click', function(){ vscode.postMessage({ type: 'discardAllEdits', sid: peSid }); });
   }
   function _peLabel(key, fallback){
     /* uses keys placed on the panel header via data attrs would require more
        HTML plumbing; for now we keep the labels English-driven via fallback */
     return fallback;
   }
-  function renderPendingEdits(items){
+  function renderPendingEdits(items, sid){
+    peSid = sid || null;
     var panel = document.getElementById('pending-edits-panel');
     if (!panel) return;
     _wirePendingEdits();
@@ -2127,7 +2129,7 @@
       bDiscard.textContent = '✕';
       bDiscard.addEventListener('click', function(ev){
         ev.stopPropagation();
-        vscode.postMessage({ type: 'discardEdit', path: it.path });
+        vscode.postMessage({ type: 'discardEdit', path: it.path, sid: peSid });
       });
       var bKeep = document.createElement('button');
       bKeep.className = 'pe-act-keep';
@@ -2135,7 +2137,7 @@
       bKeep.textContent = '✓';
       bKeep.addEventListener('click', function(ev){
         ev.stopPropagation();
-        vscode.postMessage({ type: 'keepEdit', path: it.path });
+        vscode.postMessage({ type: 'keepEdit', path: it.path, sid: peSid });
       });
       acts.appendChild(bDiscard);
       acts.appendChild(bKeep);
@@ -3588,7 +3590,7 @@
     } else if (m.type === "plan"){
       renderPlan(m.steps || [], m.todos || []);
     } else if (m.type === "pendingEdits"){
-      renderPendingEdits(m.items || []);
+      renderPendingEdits(m.items || [], m.sid || null);
     } else if (m.type === "usage"){
       bumpUsage(m.usage || {});
     } else if (m.type === "totals"){
