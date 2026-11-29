@@ -23,6 +23,15 @@ const { buildTime } = require('../utils/build-info');
 const { mcpManager }       = require('../mcp');
 
 const { SessionStore, _editTargetIndex, _userPromptIndices, _editDroppedTurns } = require('./session-store');
+
+/**
+ * Model-written session titles and a user-typed subject are interpolated into a prompt template
+ * that spells out the hand-off protocol. A quote or an angle bracket would end the attribute and
+ * let the text leak into the example, so both are flattened before they get there.
+ */
+function _promptSafe(s) {
+    return String(s || '').replace(/[<>"\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
 const { ToolExecutor } = require('./tool-executor');
 const { chatToolsFromSettings, chatSystemPrompt, resolveInteractionMode, buildCompactApiConfig } = require('./compact-request');
 const { AgentLoop }    = require('./agent-loop');
@@ -59,6 +68,9 @@ class ChatViewProvider {
         // that the review panel stays clickable after the agent's reply ends
         // and the run is reaped by AgentLoop.
         this._pendingEditsBySession = new Map();
+        // One discussion per window: whose hand-off we are waiting for, the subject and the
+        // brief waiting to be delivered. Persisted so a reload does not silently end it.
+        this._discussion = context.globalState.get('deepseekAgent.discussion', null) || null;
 
         this._store = new SessionStore(context.globalState, {
             // Heavy history goes to disk here; the Memento keeps the index (see session-storage.js).
@@ -105,6 +117,7 @@ class ChatViewProvider {
             post:            (msg) => this._post(msg),
             postSessionList: () => this._store.postList(),
             buildAttachment: () => this._buildAttachmentBlock(),
+            onHandoff:       (sid, h) => this._onHandoff(sid, h),
         });
 
         const wsR = wsRoot();
@@ -336,6 +349,8 @@ class ChatViewProvider {
                 // The webview boots with an empty list, so its first list message must be the
                 // whole thing; later ones are deltas against it.
                 this._store.postList(true);
+                // Same for the discussion panel: a reload must not hide a running discussion.
+                this._postDiscussion();
                 if (!this._store.sessionId) {
                     try {
                         // Open the session of THIS workspace: the last one activated
@@ -596,6 +611,17 @@ class ChatViewProvider {
                     await this._handleForkCommand(title);
                     break;
                 }
+                // Same command without the popup: typing `#discuss …` and pressing Enter works too.
+                if (/^#discuss(\s|$)/.test(rawText)) {
+                    await this._handleDiscussCommand(rawText.replace(/^#discuss\s*/, '').trim());
+                    break;
+                }
+                // The hash form works the same way: typing it and pressing Enter must not depend on
+                // picking the popup entry first — that is a convenience, not the contract.
+                if (/^#discuss(\s|$)/.test(rawText)) {
+                    await this._handleDiscussCommand(rawText.replace(/^#discuss\s*/, '').trim());
+                    break;
+                }
                 let skillContent = null;
                 // msg.skillName is set when a skill chip was staged in the input box.
                 // Always resolve skill content from disk (via discoverSkills) — the webview
@@ -662,6 +688,11 @@ class ChatViewProvider {
             case 'codeBlockApply':  await this._applyCodeBlock(msg.code, msg.lang); break;
             case 'codeBlockCreate': await this._createFileFromCodeBlock(msg.code, msg.lang); break;
             case 'clear':           this._store.sessionId = null; break;
+            case 'discussPick':     await this._startDiscussion(String(msg.id || ''), String(msg.subject || '')); break;
+            case 'discussionTransfer': await this._transferDiscussion(); break;
+            case 'discussionStop':  this._stopDiscussion(); break;
+            case 'discussionFinish': await this._finishDiscussion(); break;
+            case 'discussList':     await this._handleDiscussCommand('', String(msg.subject || '')); break;
             case 'regenerate':      await this._handleRegenerate(); break;
             case 'editUserMessage': this._handleEditUserMessage(msg); break;
             case 'editUserSubmit':  await this._handleEditUserSubmit(msg); break;
@@ -816,6 +847,277 @@ class ChatViewProvider {
             for (const ev of evs) this._post(ev);
             this._post({ type: 'replayEnd' });
         }, 0);
+    }
+
+    // ─── Discussions: two sessions and a human carrier ───────────────────────────
+
+    _saveDiscussion() {
+        try {
+            this._context.globalState.update('deepseekAgent.discussion', this._discussion || null);
+        } catch { /* the mode must never break a turn */ }
+    }
+
+    _sessionTitle(id) {
+        const s = this._store.all().find(x => x.id === id);
+        return (s && s.title) || id || '';
+    }
+
+    /** The discussion belongs to the folder it was started in: another window must not inherit it. */
+    _liveDiscussion() {
+        const d = this._discussion;
+        if (!d) return null;
+        return (d.ws || '') === (this._currentWs() || '') ? d : null;
+    }
+
+    _postDiscussion() {
+        const d = this._liveDiscussion();
+        if (!d) {
+            this._post({ type: 'discussion', state: null });
+            return;
+        }
+        this._post({
+            type: 'discussion',
+            state: {
+                subject: d.subject || '',
+                a: d.a, b: d.b,
+                aTitle: this._sessionTitle(d.a),
+                bTitle: this._sessionTitle(d.b),
+                waiting: d.waiting,
+                ended: !!d.ended,
+                brief: d.brief || null,
+            },
+        });
+    }
+
+    /** A discussion turn ended with a <handoff> block: it belongs to the peer side. */
+    _onHandoff(sid, handoff) {
+        const d = this._liveDiscussion();
+        if (!d) {
+            // Two different situations used to look the same in the log: no discussion at all,
+            // and a hand-off from a discussion that is not ours to accept.
+            Logger.info('DISCUSSION_HANDOFF_NO_STATE', { sid });
+            return;
+        }
+        // The relay is over: nothing may overwrite the final summary any more.
+        if (d.ended) {
+            Logger.info('DISCUSSION_HANDOFF_AFTER_END', { sid });
+            return;
+        }
+        // Both participants may hand off, not only the side the relay happens to expect. A session
+        // that did work between rounds has no other way to put it into the panel, and the old strict
+        // check threw that work away: the summary existed, the panel never learned of it.
+        if (sid !== d.a && sid !== d.b) {
+            Logger.info('DISCUSSION_HANDOFF_IGNORED', { sid, reason: 'not-a-participant' });
+            return;
+        }
+        const text = String((handoff && handoff.text) || '').trim();
+        if (!text) return;
+        // Routing follows the session id, never the attribute: a model cannot redirect a hand-off.
+        // A mismatched attribute is only worth a log — it means the format echoed in the history.
+        // The recipient is the author's counterpart, so the attribute is checked against that.
+        const expectTo = sid === d.a ? 'b' : 'a';
+        if (handoff && handoff.to && handoff.to !== expectTo) {
+            Logger.info('DISCUSSION_HANDOFF_MISROUTED', { sid, to: handoff.to, expected: expectTo });
+        }
+        d.brief = { text, from: sid, at: Date.now() };
+        // The brief belongs to whoever did not write it, whatever the turn order was.
+        d.waiting = sid === d.a ? 'b' : 'a';
+        this._saveDiscussion();
+        this._postDiscussion();
+    }
+
+    _discussionOpening(d) {
+        const peer = _promptSafe(this._sessionTitle(d.b));
+        const subject = _promptSafe(d.subject) || '—';
+        return [
+            `Start a discussion with the session "${peer}" about: ${subject}.`,
+            '',
+            '<hidden-reminder>',
+            'Briefly: what is already checked, what remains, what you want from the peer.',
+            '',
+            'End the reply with a hand-off block:',
+            `<handoff to="b" subject="${_promptSafe(d.subject)}">`,
+            '- checked: …',
+            '- open: …',
+            '- question: …',
+            '</handoff>',
+            '</hidden-reminder>',
+        ].join('\n');
+    }
+
+    _discussionHandoffText(d) {
+        const to = d.waiting === 'a' ? d.a : d.b;
+        const from = to === d.a ? d.b : d.a;
+        return [
+            `[discussion with the session "${_promptSafe(this._sessionTitle(from))}", subject: ${_promptSafe(d.subject) || '—'}]`,
+            '',
+            d.brief.text,
+            '',
+            '<hidden-reminder>',
+            'End the reply with a hand-off block for the peer:',
+            `<handoff to="${to === d.a ? 'a' : 'b'}" subject="${_promptSafe(d.subject)}">`,
+            '- checked: …',
+            '- open: …',
+            '- question: …',
+            '</handoff>',
+            '</hidden-reminder>',
+        ].join('\n');
+    }
+
+    async _handleDiscussCommand(arg, subjectHint) {
+        if (this._liveDiscussion()) {
+            Logger.info('DISCUSSION_BUSY', { a: this._discussion.a, b: this._discussion.b, waiting: this._discussion.waiting });
+            this._post({ type: 'status', text: t('discussRunning') });
+            this._postDiscussion();
+            return;
+        }
+        const sid = this._store.sessionId;
+        if (!sid) { this._post({ type: 'status', text: t('discussNoSession') }); return; }
+
+        const list = this._store.all()
+            .filter(s => !s.archived && s.id !== sid && (s.ws || '') === (this._currentWs() || ''))
+            .sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
+
+        if (!arg) {
+            Logger.info('DISCUSSION_LIST', { count: list.length, subject: String(subjectHint || '').slice(0, 60) });
+            if (!list.length) {
+                this._post({ type: 'status', text: t('discussNoPeers') });
+                return;
+            }
+            this._post({
+                type: 'discussPick',
+                subject: String(subjectHint || '').slice(0, 120),
+                items: list.slice(0, 30).map(s => ({
+                    id: s.id, title: s.title || s.id,
+                    updatedAt: s.updatedAt || 0, msgCount: s.msgCount || 0,
+                })),
+            });
+            return;
+        }
+
+        // "/discuss «заголовок» тема" or "/discuss заголовок тема" — the first token is the peer.
+        const m = /^"([^"]+)"\s*([\s\S]*)$/.exec(arg) || /^(\S+)\s*([\s\S]*)$/.exec(arg);
+        const wanted  = (m ? m[1] : arg).trim();
+        const subject = (m ? m[2] : '').trim();
+        const lower   = wanted.toLowerCase();
+        const target  = list.find(s => s.id === wanted)
+            || list.find(s => (s.title || '').toLowerCase() === lower)
+            || list.find(s => (s.title || '').toLowerCase().startsWith(lower));
+        if (!target) {
+            this._post({ type: 'status', text: tf('discussNotFound', { name: wanted }) });
+            return;
+        }
+        await this._startDiscussion(target.id, subject);
+    }
+
+    async _startDiscussion(bSid, subject) {
+        const a = this._store.sessionId;
+        Logger.info('DISCUSSION_PICK', { from: a, to: bSid, subject: String(subject || '').slice(0, 60) });
+        if (!a) { this._post({ type: 'status', text: t('discussNoSession') }); return; }
+        if (!bSid || bSid === a) { this._post({ type: 'status', text: t('discussNeedTwo') }); return; }
+        // The picker was built seconds ago: the peer may be gone by now, and the key may be missing.
+        // Both are checked before any state exists, so a refusal cannot leave a dead discussion.
+        if (!this._store.all().some(s => s.id === bSid)) {
+            this._post({ type: 'status', text: t('discussPeerGone') });
+            return;
+        }
+        const cfg = vscode.workspace.getConfiguration('deepseekAgent');
+        const provId = str(cfg.get('provider')) || 'deepseek';
+        const prov = require('../providers').getProvider(provId);
+        if (!prov || !prov.noApiKey) {
+            const key = await this._context.secrets.get('deepseekAgent.apiKey');
+            if (!key) { this._post({ type: 'status', text: t('apiKeyMissing') }); return; }
+        }
+        // `handleSend` returns silently while a run is busy. Creating the state first would leave
+        // the panel waiting for a hand-off from a turn that never started.
+        const busy = this._runs.get(a);
+        if (busy && busy.busy) {
+            Logger.info('DISCUSSION_BUSY_SOURCE', { sid: a });
+            this._post({ type: 'status', text: t('discussBusy') });
+            return;
+        }
+
+        this._discussion = {
+            a, b: bSid,
+            ws: this._currentWs() || '',
+            subject: String(subject || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+            waiting: 'a',
+            brief: null,
+            at: Date.now(),
+        };
+        this._saveDiscussion();
+        this._postDiscussion();
+        this._post({ type: 'discussStarted' });
+        Logger.info('DISCUSSION_START', { a, b: bSid, subject: this._discussion.subject });
+        this._loop.handleSend(this._discussionOpening(this._discussion), [], null)
+            .catch((e) => Logger.info('DISCUSSION_SEND_ERROR', { message: e && e.message ? e.message : String(e) }));
+    }
+
+    /** Hand the brief to the side we are waiting for, switch there and prefill it. */
+    async _transferDiscussion() {
+        const d = this._liveDiscussion();
+        if (!d || !d.brief) return;
+        // A closed discussion is carried to the initiator, never back to the peer.
+        const target = d.ended ? d.a : (d.waiting === 'a' ? d.a : d.b);
+        Logger.info('DISCUSSION_TRANSFER', { to: target, chars: d.brief.text.length });
+        await this._loadSession(target);
+        // After the last round the summary is carried, not continued: no block request in the text.
+        this._post({ type: 'prefill', text: d.ended ? this._discussionClosingText(d) : this._discussionHandoffText(d) });
+        // The brief stays: `prefill` lives only in the composer, so clearing it would lose the
+        // summary on a reload before the user sends. `deliveredAt` turns the button into
+        // "Insert again"; a new hand-off replaces the brief and drops the mark.
+        d.brief.deliveredAt = Date.now();
+        this._saveDiscussion();
+        this._postDiscussion();
+    }
+
+    /**
+     * End the relay. Nothing is sent to the peer: the closing message is composed into the
+     * composer, the same way a hand-off is carried, and the user decides when it goes out.
+     */
+    async _finishDiscussion() {
+        const d = this._liveDiscussion();
+        if (!d || d.ended) return;
+        d.ended = true;
+        this._saveDiscussion();
+        this._postDiscussion();
+        // The closing message is the initiator's, always: the discussion ends in the session that
+        // started it, whoever wrote the last summary and wherever the user happens to stand.
+        const target = d.a;
+        Logger.info('DISCUSSION_FINISH', {
+            a: d.a, b: d.b, to: target, subject: d.subject, hasBrief: !!(d.brief && d.brief.text),
+        });
+        if (target && this._store.sessionId !== target) await this._loadSession(target);
+        this._post({ type: 'prefill', text: this._discussionClosingText(d) });
+    }
+
+    /**
+     * The last message of the discussion, for the user to send by hand: the peer's summary first,
+     * then the note that closes the relay, so the model does not answer with another hand-off.
+     */
+    _discussionClosingText(d) {
+        // Addressed to the peer, from the initiator: the header names the session it talks to.
+        const from = _promptSafe(this._sessionTitle(d.b)) || '—';
+        const subject = _promptSafe(d.subject) || '—';
+        const lines = [];
+        if (d.brief && d.brief.text) lines.push(d.brief.text, '');
+        lines.push(`[closing message of the discussion with "${from}", subject: ${subject}]`);
+        lines.push('');
+        lines.push('<hidden-reminder>');
+        lines.push('This is the last message of the discussion. Do not ask for another hand-off and');
+        lines.push('do not continue the relay: summarise what was established, what remains open, and');
+        lines.push('what to do next.');
+        lines.push('</hidden-reminder>');
+        return lines.join('\n');
+    }
+
+    _stopDiscussion() {
+        // Nothing of the discussion runs as a turn any more, so Stop only drops the state: aborting
+        // a run here would kill whatever the peer session happens to be doing on its own.
+        Logger.info('DISCUSSION_STOP', { a: this._discussion && this._discussion.a, b: this._discussion && this._discussion.b });
+        this._discussion = null;
+        this._saveDiscussion();
+        this._postDiscussion();
     }
 
     // Issue #142 P3-1: user-initiated `/compact [focus]` command.
@@ -1228,6 +1530,7 @@ class ChatViewProvider {
             : (Array.isArray(m.content) ? (m.content.find(p => p?.type === 'text')?.text || '') : '');
         text = text.replace(/^<context-state>[\s\S]*?<\/context-state>\s*/, '')
                    .replace(/^---\s*\n[\s\S]*?\n---\s*\n\n?/, '')
+                   .replace(/<hidden-reminder>[\s\S]*?<\/hidden-reminder>/g, '')
                    .replace(/<attachment path="[^"]*">[\s\S]*?<\/attachment>\n\n?/g, '').trim();
         // Nothing is cut here. Opening the dialog is not a decision — the truncation happens on
         // save, after the reader has been told how many turns it costs.

@@ -164,6 +164,15 @@ const STRINGS = {
     archiveRoleUser:      'User',
     archiveRoleAssistant: 'Assistant',
     archiveThoughtsLabel: 'Reasoning',
+
+    // ── Discussions between sessions ──────────────────────────────────────
+    discussNoSession:     'No active session to discuss from',
+    discussRunning:       'A discussion is already running — press Stop first',
+    discussNoPeers:       'No other sessions in this folder',
+    discussNeedTwo:       'A discussion needs two different sessions',
+    discussNotFound:      'Session "{name}" not found in this folder',
+    discussBusy:          'The session is still working — wait for its turn to finish',
+    discussPeerGone:      'That session no longer exists',
 };
 
 function t(key) {

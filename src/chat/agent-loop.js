@@ -24,6 +24,7 @@ const { readCompactPolicy } = require('./compact-policy');
 const { measure, contextStateBlock } = require('./context-meter');
 const { chatToolsFromSettings, chatSystemPrompt, resolveInteractionMode, buildCompactApiConfig, buildRequestMessages } = require('./compact-request');
 const { AskGate, parseAskBlock, brokenBlockAsCode } = require('./ask-block');
+const { HandoffGate, parseHandoffBlock, brokenHandoffAsCode } = require('./handoff-block');
 const { _dropOrphanToolCallGroups } = require('./session-store');
 const { sanitizeForReminder } = require('./digest');
 const {
@@ -120,6 +121,7 @@ class AgentLoop {
         this._post           = opts.post;
         this._postSessionList = opts.postSessionList;
         this._buildAttachment = opts.buildAttachment;
+        this._onHandoff      = opts.onHandoff || null;
     }
 
     // ─── Main entry ──────────────────────────────────────────────────────────
@@ -341,9 +343,11 @@ class AgentLoop {
         let pendingDelta   = '';
         // Holds back a trailing <ask> panel so its tags never flash in the chat as text.
         let askGate = new AskGate();
+        // The same for a <handoff> block, which only exists while a discussion is running.
+        let handoffGate = new HandoffGate();
         const flushDelta = () => {
             if (!pendingDelta) return;
-            const txt = askGate.push(pendingDelta);
+            const txt = handoffGate.push(askGate.push(pendingDelta));
             pendingDelta = '';
             if (txt) this._postToRun(run, { type: 'replyDelta', text: txt });
         };
@@ -577,9 +581,10 @@ class AgentLoop {
                 // A fresh gate for every request: a panel shown in one iteration must not leave
                 // the gate closed for the next one, or its tags would reach the webview as text.
                 askGate = new AskGate();
+                handoffGate = new HandoffGate();
                 const res = await this._streamOnce(run, turnCtx, {
                     chatTools, messages: finalMsgs,
-                    signal, iter, postProgress, gate: askGate, estTokens, turn, flushDelta,
+                    signal, iter, postProgress, gate: askGate, gateHandoff: handoffGate, estTokens, turn, flushDelta,
                     onText: (delta) => {
                         pendingDelta += delta;
                         const now = Date.now();
@@ -1045,9 +1050,10 @@ class AgentLoop {
         });
         let tail = '';
         let tailThoughts = '';
-        // Same gate as the main loop: this reply may end with a panel too, and its tags
-        // must not reach the webview as text here either.
+        // Same gates as the main loop: this reply may end with a panel or a hand-off, and neither
+        // set of tags may reach the webview as text here either.
         const forceGate = new AskGate();
+        const forceHandoffGate = new HandoffGate();
         // Deliberately not saved as the session snapshot: this request carries the stop
         // instruction and drops the tool set, so it is not the shape a compaction has to
         // replay. The iteration above left a snapshot of the real request in place, and it
@@ -1057,7 +1063,7 @@ class AgentLoop {
             {
                 onDelta:    t => {
                     tail += t; run.reply.asst += t;
-                    const visible = forceGate.push(t);
+                    const visible = forceHandoffGate.push(forceGate.push(t));
                     if (visible) this._postToRun(run, { type: 'replyDelta', text: visible });
                 },
                 onThinking: t => { tailThoughts += t; run.reply.thoughts += t; this._postToRun(run, { type: 'thinkingDelta', text: t }); },
@@ -1068,13 +1074,26 @@ class AgentLoop {
         // of a runaway turn out of the totals.
         addForce(forceRes && forceRes.usage);
         const forceTail = forceGate.finish();
-        if (forceTail.rest) this._postToRun(run, { type: 'replyDelta', text: forceTail.rest });
+        const afterAsk = forceHandoffGate.push(forceTail.rest);
+        if (afterAsk) this._postToRun(run, { type: 'replyDelta', text: afterAsk });
         if (forceTail.block) {
             const forceQuestions = parseAskBlock(forceTail.block);
             if (forceQuestions) {
                 this._postToRun(run, { type: 'askPanel', questions: forceQuestions });
             } else {
                 this._postToRun(run, { type: 'replyDelta', text: '\n\n' + brokenBlockAsCode(forceTail.block) });
+            }
+        }
+        const forceHandoffTail = forceHandoffGate.finish();
+        if (forceHandoffTail.rest) this._postToRun(run, { type: 'replyDelta', text: forceHandoffTail.rest });
+        if (forceHandoffTail.block) {
+            const forceHandoff = parseHandoffBlock(forceHandoffTail.block);
+            if (forceHandoff) {
+                // The panel is driven by the discussion state: the summary belongs to the peer and
+                // is not part of this transcript.
+                if (typeof this._onHandoff === 'function') this._onHandoff(sid, forceHandoff);
+            } else {
+                this._postToRun(run, { type: 'replyDelta', text: '\n\n' + brokenHandoffAsCode(forceHandoffTail.block) });
             }
         }
         if (tail) run.messages.push({
@@ -1094,7 +1113,7 @@ class AgentLoop {
      */
     async _streamOnce(run, ctx, {
         chatTools, messages, signal, iter,
-        postProgress, gate, estTokens, turn, flushDelta, onText,
+        postProgress, gate, gateHandoff, estTokens, turn, flushDelta, onText,
     }) {
         const { provider, apiKey, baseUrl, model, askMode, sid } = ctx;
         let assistantText = '', reasoningText = '';
@@ -1145,13 +1164,28 @@ class AgentLoop {
         // gate held them back, and here they become a panel. When the JSON is unusable
         // the block is shown as a code fence instead — a bad panel must not cost a reply.
         const askTail = gate.finish();
-        if (askTail.rest) this._postToRun(run, { type: 'replyDelta', text: askTail.rest });
+        const afterAsk = gateHandoff.push(askTail.rest);
+        if (afterAsk) this._postToRun(run, { type: 'replyDelta', text: afterAsk });
         if (askTail.block) {
             const askQuestions = parseAskBlock(askTail.block);
             if (askQuestions) {
                 this._postToRun(run, { type: 'askPanel', questions: askQuestions });
             } else {
                 this._postToRun(run, { type: 'replyDelta', text: '\n\n' + brokenBlockAsCode(askTail.block) });
+            }
+        }
+        // A discussion reply ends with a <handoff> block instead: its summary belongs to the
+        // peer session, so it never shows up in the transcript as tags.
+        const handoffTail = gateHandoff.finish();
+        if (handoffTail.rest) this._postToRun(run, { type: 'replyDelta', text: handoffTail.rest });
+        if (handoffTail.block) {
+            const handoff = parseHandoffBlock(handoffTail.block);
+            if (handoff) {
+                // No webview event: the panel is driven by the discussion state, and the summary
+                // itself goes to the peer, not into this transcript.
+                if (typeof this._onHandoff === 'function') this._onHandoff(sid, handoff);
+            } else {
+                this._postToRun(run, { type: 'replyDelta', text: '\n\n' + brokenHandoffAsCode(handoffTail.block) });
             }
         }
         // The request an iteration actually puts on the wire. That is the unit DeepSeek

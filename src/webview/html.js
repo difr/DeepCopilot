@@ -71,6 +71,7 @@ function buildWebviewHtml(webview, extensionUri, build) {
 <!-- #cbt kept hidden: chat.js references it for /clear command & Ctrl+K shortcut -->
 <button id="cbt" style="display:none" aria-hidden="true"></button>
 <div id="topbar">
+  <span id="sb-title" class="sb-title"></span>
   <button id="sb-sessions-btn" title="${ui.sessions}" aria-label="${ui.sessions}" aria-controls="right" aria-expanded="false"><i class="codicon codicon-history"></i></button>
   <button id="sb-new-btn" title="${ui.newSession}" aria-label="${ui.newSession}"><i class="codicon codicon-comment-add"></i></button>
 </div>

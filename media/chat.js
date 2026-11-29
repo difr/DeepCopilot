@@ -333,6 +333,62 @@
   var sess = { tokens:0, completion:0, cost:0, cacheHit:0, promptTotal:0, turns:0 };
   var sessions = [], activeSessionId = null, currentWs = "";
   var showAllSessions = false, SESSION_LIMIT = 10;
+  var dpCollapsed = false, dpState = null;
+  var dpPos = null;
+  var dpSeenBrief = 0;   // `at` of the last brief that forced the panel open
+
+  /* Keeps the card reachable: a stored position survives a window resize only after this. */
+  function topLimit(){
+    // The top bar floats above the card, so a drag must stop below it or the header is gone.
+    var tb = document.getElementById("topbar");
+    var bottom = tb ? tb.getBoundingClientRect().bottom : 0;
+    return Math.max(0, Math.round(bottom) + 4);
+  }
+
+  function clampDp(left, top){
+    var w = 320, h = 96;
+    var el = document.getElementById("discussion-panel");
+    if (el){
+      var r = el.getBoundingClientRect();
+      if (r.width) w = r.width;
+      if (r.height) h = r.height;
+    }
+    var maxL = Math.max(0, window.innerWidth  - Math.min(w, window.innerWidth));
+    var maxT = Math.max(0, window.innerHeight - Math.min(h, window.innerHeight));
+    var minT = topLimit();
+    return {
+      left: Math.max(0, Math.min(maxL, left)),
+      top:  Math.max(minT, Math.min(Math.max(minT, maxT), top)),
+    };
+  }
+
+  try {
+    var _dpSaved = JSON.parse(localStorage.getItem("deepcopilot.dpPos") || "null");
+    if (_dpSaved && typeof _dpSaved.left === "number" && typeof _dpSaved.top === "number") {
+      // The size is a preference too: dropping it here made a resized card come back at its
+      // default size after every reload.
+      dpPos = { left: _dpSaved.left, top: _dpSaved.top };
+      if (typeof _dpSaved.w === "number") dpPos.w = _dpSaved.w;
+      if (typeof _dpSaved.h === "number") dpPos.h = _dpSaved.h;
+    }
+  } catch (e) { dpPos = null; }
+
+  window.addEventListener("resize", function(){
+    if (!dpPos) return;
+    var el = document.getElementById("discussion-panel");
+    if (!el) return;
+    // Display only: a narrow window must not rewrite the position the user picked.
+    var p = clampDp(dpPos.left, dpPos.top);
+    el.style.left = p.left + "px";
+    el.style.top = p.top + "px";
+    el.style.right = "auto";
+    el.style.bottom = "auto";
+    if (dpPos.w) el.style.width  = Math.max(240, Math.min(dpPos.w, window.innerWidth  - p.left)) + "px";
+    // A collapsed card owns no stored height: re-applying it here left an empty box behind the
+    // header and pinned the buttons to its bottom edge.
+    if (dpPos.h && !dpCollapsed) el.style.height = Math.max(140,  Math.min(dpPos.h, window.innerHeight - p.top))  + "px";
+    else el.style.height = "";
+  });
   /* Smart scroll: only auto-stick to bottom when user is at/near bottom; otherwise leave alone. */
   var stick = true;
   var jumpBtn = document.createElement("button");
@@ -1173,6 +1229,14 @@
     for (var i=0; i<old.length; i++) old[i].parentNode.removeChild(old[i]);
   }
 
+  /* What a user bubble shows: instructions wrapped in <hidden-reminder> stay in data-orig-text
+     (Edit sends them back whole) but never reach the feed. */
+  function userShownText(text){
+    return String(text || "")
+      .replace(/<hidden-reminder>[\s\S]*?<\/hidden-reminder>/g, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
   function add(role, text, ts){
     if (es) es.style.display = "none";
     var d = document.createElement("div");
@@ -1182,7 +1246,8 @@
       d.className = "msgU";
       d.dataset.msgIdx = idx;
       d.dataset.origText = text || "";
-      d.innerHTML = "<div class=\"msgU-body\">" + escHtml(text) + "</div>" + userActsHtml(ts);
+      var shown = userShownText(text);
+      d.innerHTML = "<div class=\"msgU-body\">" + escHtml(shown) + "</div>" + userActsHtml(ts);
     } else { d.className = "err"; d.textContent = text; }
     if (thk && thk.parentNode === msgs) msgs.insertBefore(d, thk); else msgs.appendChild(d);
     ascroll();
@@ -1203,29 +1268,41 @@
     return d;
   }
 
-  /* Stored replies keep their <ask> block so the prompt prefix still matches what the model
-     produced; when replaying history the block is dropped from the view. Same rules as the
-     streaming gate: only at the start of a line, never inside a fenced code block — otherwise
+  /* Stored replies keep their <ask> and <handoff> blocks so the prompt prefix still matches what
+     the model produced; when replaying history the blocks are dropped from the view. Same rules as
+     the streaming gates: only at the start of a line, never inside a fenced code block — otherwise
      an example in ``` would vanish from an old reply. */
-  function stripAskMarkup(s){
-    var text = String(s || "");
+  function stripMarkerMarkup(text, open, close){
+    var s = String(text || "");
     var out = "";
     var i = 0;
     for (;;){
-      var at = text.indexOf("<ask>", i);
-      if (at < 0){ out += text.slice(i); break; }
-      var lineStart = at === 0 || text.charAt(at - 1) === "\n";
-      var fences = (text.slice(0, at).match(/^```/gm) || []).length;
+      var at = s.indexOf(open, i);
+      if (at < 0){ out += s.slice(i); break; }
+      var lineStart = at === 0 || s.charAt(at - 1) === "\n";
+      var fences = (s.slice(0, at).match(/^```/gm) || []).length;
       if (!lineStart || fences % 2 === 1){
-        out += text.slice(i, at + 5);
-        i = at + 5;
+        out += s.slice(i, at + open.length);
+        i = at + open.length;
         continue;
       }
-      out += text.slice(i, at);
-      var close = text.indexOf("</ask>", at + 5);
-      i = close < 0 ? text.length : close + 6;
+      out += s.slice(i, at);
+      var end = s.indexOf(close, at + open.length);
+      if (end < 0){
+        // A missing close tag means the reply was cut mid-block (abort, error). Dropping the rest
+        // of the text would hide an answer the user already saw while it streamed.
+        out += s.slice(at + open.length);
+        i = s.length;
+        break;
+      }
+      i = end + close.length;
     }
-    return out.replace(/\s+$/, "");
+    return out;
+  }
+
+  function stripAskMarkup(s){
+    return stripMarkerMarkup(stripMarkerMarkup(s, "<ask>", "</ask>"), "<handoff", "</handoff>")
+      .replace(/\s+$/, "");
   }
 
   /* A passage may carry newlines: the model writes prose, not one-liners. Every line is quoted
@@ -2294,6 +2371,7 @@
     { name: "#problems",  desc: "Workspace diagnostics / Problems panel",   ref: "problems"                   },
     { name: "#changes",   desc: "Git unstaged changes (git diff)",          ref: "changes"                    },
     { name: "#terminal",  desc: "Terminal selection",                       ref: "terminal"                   },
+    { name: "#discuss",   desc: "Discuss with another session",             local: "discuss"                  },
     { name: "#symbol:",   desc: "Workspace symbol (function/class) + name", ref: "symbol",  needsArg: true    },
     { name: "#fetch:",    desc: "Fetch URL content + link",                 ref: "fetch",   needsArg: true    },
   ];
@@ -2519,6 +2597,17 @@
         return;
       }
       var ref = it.ref;
+      // #discuss is a local action: it opens the session picker instead of inserting a chip.
+      if (it.local === "discuss") {
+        // The text stays in the composer until a peer is chosen: a refusal (no peers, no session)
+        // must not destroy what the user typed. The subject is a collapsed copy for the field.
+        var dpSubject = (bh + " " + ah).replace(/\s+/g, " ").trim();
+        inp.value = bh + ah;
+        autosize();
+        hidePop();
+        vscode.postMessage({ type: "discussList", subject: dpSubject });
+        return;
+      }
       // #file → open VS Code native file picker via extension host.
       // Result comes back as a 'filePickerResult' message.
       if (ref === "file") {
@@ -3656,7 +3745,24 @@
         sessions = Object.keys(byId).map(function(k){ return byId[k]; });
       }
       activeSessionId = m.activeId || null;
+      updateTopTitle();
       renderSessions();
+    } else if (m.type === "discussion"){
+      renderDiscussion(m.state);
+    } else if (m.type === "discussPick"){
+      openDiscussPicker(m.items || [], m.subject || "");
+    } else if (m.type === "discussStarted"){
+      /* The discussion really started: only now is the composer text safe to clear — a refusal
+         leaves it in place. */
+      inp.value = "";
+      autosize();
+    } else if (m.type === "prefill"){
+      if (typeof m.text === "string"){
+        inp.value = m.text;
+        autosize();
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
     } else if (m.type === "replayStart"){
       /* Issue #143: extension is about to flood us with buffered events
          from a background session. Suppress per-event ascroll() so we
@@ -3669,6 +3775,7 @@
       if (stick) requestAnimationFrame(function(){ msgs.scrollTop = msgs.scrollHeight; });
     } else if (m.type === "sessionLoaded"){
       activeSessionId = m.id || null;
+      updateTopTitle();
       /* Only restore spinner timer if the extension confirms the run is still
          in-flight (m.busy === true).  Completed runs are deleted from memory
          on the extension side, so their events are never replayed — without
@@ -3880,8 +3987,275 @@
     return i >= 0 ? s.slice(i + 1) : s;
   }
 
-  function renderSessions(){
-    var q = (dsearch && dsearch.value || "").trim().toLowerCase();
+  /* Floating discussion panel: whose hand-off we await, the brief, transfer and Stop.
+     Rebuilt from state on every message, so a reload or a session switch cannot leave it stale. */
+  function renderDiscussion(state){
+    var panel = document.getElementById("discussion-panel");
+    if (!state){
+      if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
+      return;
+    }
+    if (!panel){
+      panel = document.createElement("div");
+      panel.id = "discussion-panel";
+      document.body.appendChild(panel);
+    }
+    panel.innerHTML = "";
+    dpState = state;
+    /* A new hand-off brings the panel back once; the user's own collapse wins after that. */
+    if (state.brief && !state.brief.deliveredAt && state.brief.at !== dpSeenBrief) {
+      dpCollapsed = false;
+      dpSeenBrief = state.brief.at;
+    }
+    panel.className = dpCollapsed ? "dp-collapsed" : "";
+
+    var head = document.createElement("div");
+    head.className = "dp-head";
+
+    var chev = document.createElement("span");
+    chev.className = "dp-chev";
+    chev.textContent = dpCollapsed ? "▸" : "▾";
+    chev.title = dpCollapsed ? "Expand" : "Collapse";
+    chev.addEventListener("click", function(){ dpCollapsed = !dpCollapsed; renderDiscussion(dpState); });
+    head.appendChild(chev);
+
+    var htxt = document.createElement("span");
+    htxt.textContent = "Discussion";
+    head.appendChild(htxt);
+    panel.appendChild(head);
+
+    /* The header is the drag handle: pointer capture keeps the move events on it even when the
+       cursor leaves the card. Position is remembered per webview, so a rebuild keeps it. */
+    head.style.cursor = "move";
+    head.addEventListener("pointerdown", function(e){
+      if (e.target && e.target.closest && (e.target.closest(".dp-chev") || e.target.closest(".dp-resize"))) return;
+      var rect = panel.getBoundingClientRect();
+      var dx = e.clientX - rect.left;
+      var dy = e.clientY - rect.top;
+      try { head.setPointerCapture(e.pointerId); } catch (_e) { /* older webviews */ }
+      var move = function(ev){
+        // Same bounds as the render clamp: a position that the drag allows must not be snapped
+        // back by the next state post.
+        var p = clampDp(ev.clientX - dx, ev.clientY - dy);
+        panel.style.left = p.left + "px";
+        panel.style.top = p.top + "px";
+        panel.style.right = "auto";
+        panel.style.bottom = "auto";
+        dpPos = Object.assign({}, dpPos, { left: p.left, top: p.top });
+      };
+      var up = function(){
+        head.removeEventListener("pointermove", move);
+        head.removeEventListener("pointerup", up);
+        head.removeEventListener("pointercancel", up);
+        try { localStorage.setItem("deepcopilot.dpPos", JSON.stringify(dpPos)); } catch (_e) { /* ignore */ }
+      };
+      head.addEventListener("pointermove", move);
+      head.addEventListener("pointerup", up);
+      head.addEventListener("pointercancel", up);   // a rebuild mid-gesture ends here, not with pointerup
+      e.preventDefault();
+    });
+
+    /* Double-clicking the header puts the card back where the stylesheet says it belongs. */
+    head.addEventListener("dblclick", function(){
+      dpPos = null;
+      try { localStorage.removeItem("deepcopilot.dpPos"); } catch (_e) { /* ignore */ }
+      panel.style.left = "";
+      panel.style.top = "";
+      panel.style.right = "";
+      panel.style.bottom = "";
+      panel.style.width = "";
+      panel.style.height = "";
+    });
+
+    /* Bottom-right grip: the card grows with the pointer, clamped to the window and to a size
+       where the header row and the buttons still fit. */
+    var grip = document.createElement("div");
+    grip.className = "dp-resize";
+    grip.title = "Resize";
+    panel.appendChild(grip);
+    grip.addEventListener("pointerdown", function(e){
+      e.preventDefault();
+      var rect = panel.getBoundingClientRect();
+      var sx = e.clientX, sy = e.clientY;
+      var sw = rect.width, sh = rect.height;
+      // From here on the card is anchored by its top-left corner, so resizing never walks left.
+      panel.style.left = rect.left + "px";
+      panel.style.top = rect.top + "px";
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+      try { grip.setPointerCapture(e.pointerId); } catch (_e) { /* older webviews */ }
+      var move = function(ev){
+        var w = Math.max(240, Math.min(window.innerWidth  - rect.left - 4, sw + (ev.clientX - sx)));
+        var h = Math.max(140,  Math.min(window.innerHeight - rect.top  - 4, sh + (ev.clientY - sy)));
+        panel.style.width  = w + "px";
+        panel.style.height = h + "px";
+        dpPos = Object.assign({}, dpPos, { left: rect.left, top: rect.top, w: w, h: h });
+      };
+      var up = function(){
+        grip.removeEventListener("pointermove", move);
+        grip.removeEventListener("pointerup", up);
+        grip.removeEventListener("pointercancel", up);
+        try { localStorage.setItem("deepcopilot.dpPos", JSON.stringify(dpPos)); } catch (_e) { /* ignore */ }
+      };
+      grip.addEventListener("pointermove", move);
+      grip.addEventListener("pointerup", up);
+      grip.addEventListener("pointercancel", up);
+    });
+
+    var subj = document.createElement("div");
+    subj.className = "dp-subject";
+    subj.textContent = state.subject || "(no subject)";
+    panel.appendChild(subj);
+
+    var who = document.createElement("div");
+    who.className = "dp-who";
+    who.textContent = (state.aTitle || "A") + " ↔ " + (state.bTitle || "B");
+    panel.appendChild(who);
+
+    var peer = state.waiting === "a" ? (state.aTitle || "A") : (state.bTitle || "B");
+    if (state.brief && state.brief.text){
+      var pre = document.createElement("pre");
+      pre.className = "dp-brief";
+      pre.textContent = state.brief.text;
+      panel.appendChild(pre);
+    } else {
+      var wait = document.createElement("div");
+      wait.className = "dp-wait";
+      wait.textContent = "Waiting for a hand-off from " + peer;
+      panel.appendChild(wait);
+    }
+
+    var bar = document.createElement("div");
+    bar.className = "dp-bar";
+
+    /* A finished discussion carries its closing message into the composer instead: sending the
+       same summary back to the peer would ask for a hand-off nobody may answer any more. */
+    if (state.brief && state.brief.text && !state.ended){
+      var go = document.createElement("button");
+      go.className = "dp-btn";
+      go.textContent = (state.brief.deliveredAt || state.ended) ? "Insert again" : "Send to " + peer;
+      go.addEventListener("click", function(){
+        if (!state.brief.deliveredAt) dpCollapsed = true;   // the step is done: get out of the way
+        vscode.postMessage({ type: "discussionTransfer" });
+      });
+      bar.appendChild(go);
+    }
+
+    if (!state.ended){
+      var fin = document.createElement("button");
+      fin.className = "dp-btn dp-finish";
+      fin.textContent = "Finish";
+      fin.title = "End the discussion and put the closing message into the composer";
+      fin.addEventListener("click", function(){ vscode.postMessage({ type: "discussionFinish" }); });
+      bar.appendChild(fin);
+    }
+
+    var stop = document.createElement("button");
+    stop.className = "dp-btn dp-stop";
+    stop.textContent = state.ended ? "Close" : "Stop";
+    stop.title = state.ended ? "Close the panel" : "Abort the discussion without a summary";
+    stop.addEventListener("click", function(){ vscode.postMessage({ type: "discussionStop" }); });
+    bar.appendChild(stop);
+
+    panel.appendChild(bar);
+
+    /* Position last: the clamp measures the card with its children in place, and it never writes
+       the result back — `dpPos` is the user's preference, not the current display. */
+    if (dpPos){
+      var dpShow = clampDp(dpPos.left, dpPos.top);
+      panel.style.left = dpShow.left + "px";
+      panel.style.top = dpShow.top + "px";
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+      if (dpPos.w) panel.style.width  = Math.max(240, Math.min(dpPos.w, window.innerWidth  - dpShow.left)) + "px";
+      // The stored height belongs to the expanded shape. Collapsed, the card is exactly its header
+      // row and its buttons, so the height is dropped instead of re-applied.
+      if (dpPos.h && !dpCollapsed) panel.style.height = Math.max(140,  Math.min(dpPos.h, window.innerHeight - dpShow.top))  + "px";
+      else panel.style.height = "";
+    }
+  }
+
+  /* Session picker for a bare /discuss: choose the peer and name the subject. */
+  function openDiscussPicker(items, subject){
+    var old = document.getElementById("discuss-picker");
+    if (old){
+      // Closing properly matters: the old dialog holds a capturing keydown listener.
+      if (typeof old.__dpClose === "function") old.__dpClose();
+      else if (old.parentNode) old.parentNode.removeChild(old);
+    }
+
+    var wrap = document.createElement("div");
+    wrap.id = "discuss-picker";
+
+    var box = document.createElement("div");
+    box.className = "dsp-box";
+
+    var title = document.createElement("div");
+    title.className = "dsp-title";
+    title.textContent = "Discuss with a session";
+    box.appendChild(title);
+
+    var subj = document.createElement("textarea");
+    subj.className = "dsp-subj";
+    subj.rows = 2;
+    subj.placeholder = "subject (Enter adds a line, Esc closes)";
+    subj.value = String(subject || "");
+    box.appendChild(subj);
+
+    var list = document.createElement("div");
+    list.className = "dsp-list";
+    items.forEach(function(it){
+      var row = document.createElement("button");
+      row.className = "dsp-row";
+      row.textContent = it.title + (it.msgCount ? " · " + it.msgCount : "");
+      row.addEventListener("click", function(){
+        vscode.postMessage({ type: "discussPick", id: it.id, subject: String(subj.value || "").trim() });
+        close();
+      });
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+
+    var cancel = document.createElement("button");
+    cancel.className = "dsp-cancel";
+    cancel.textContent = "Cancel";
+
+    var onKey = function(e){
+      if (e.key === "Escape"){
+        e.preventDefault();
+        e.stopPropagation();   // the composer closes a dialog and also sends Stop on Escape
+        close();
+      }
+    };
+    function close(){
+      document.removeEventListener("keydown", onKey, true);
+      if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+    }
+    wrap.__dpClose = close;
+    document.addEventListener("keydown", onKey, true);
+
+    cancel.addEventListener("click", close);
+    box.appendChild(cancel);
+
+    wrap.appendChild(box);
+    document.body.appendChild(wrap);
+    /* Without the focus, typing lands in the composer behind the dialog. */
+    setTimeout(function(){ subj.focus(); }, 0);
+  }
+
+  /* The session list may be closed, so the active session's name lives in the top bar. */
+  function updateTopTitle(){
+    var el = document.getElementById("sb-title");
+    if (!el) return;
+    var s = null;
+    for (var i = 0; i < sessions.length; i++){
+      if (sessions[i].id === activeSessionId){ s = sessions[i]; break; }
+    }
+    el.textContent = s ? (s.title || "") : "";
+    el.title = el.textContent;
+  }
+
+  function renderSessions(){    var q = (dsearch && dsearch.value || "").trim().toLowerCase();
     var list = sessions.slice();
     if (scopeMode === "ws" && currentWs) list = list.filter(function(s){ return (s.ws||"") === currentWs; });
     if (q) list = list.filter(function(s){ return (s.title||"").toLowerCase().indexOf(q) >= 0 || (s.preview||"").toLowerCase().indexOf(q) >= 0; });
@@ -4143,9 +4517,9 @@
     var editor = msgU.querySelector(".msgU-editor");
     if (editor) editor.remove();
     if (!keepText){
-      /* Restore original bubble content from origText */
+      /* The bubble shows the visible text: origText keeps the hidden reminders for Edit. */
       var body = msgU.querySelector(".msgU-body");
-      if (body) body.textContent = msgU.dataset.origText || "";
+      if (body) body.textContent = userShownText(msgU.dataset.origText || "");
     }
   }
   function submitEdit(msgU){

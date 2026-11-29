@@ -883,3 +883,158 @@ body.vscode-light .settings-test-result.ok{color:#267f26}
   border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
 }
 .askBtnGhost:hover{ background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.12)); }
+
+/* ── Discussion panel: a compact floating card, top-right, collapsible ────── */
+#discussion-panel{
+  position: fixed;
+  right: 12px;
+  top: 48px;
+  left: auto;
+  bottom: auto;
+  width: 320px;
+  max-height: calc(100vh - 60px);
+  /* A column, so the buttons stay on the bottom edge when the card is taller than its content. */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 60;
+  padding: 8px 12px;
+  border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
+  border-radius: 8px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  box-shadow: 0 6px 24px rgba(0,0,0,.25);
+  font-size: 12px;
+}
+.dp-resize{
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--vscode-panel-border, rgba(128,128,128,.55)) 50%);
+  border-bottom-right-radius: 8px;
+}
+#discussion-panel.dp-collapsed{ padding: 4px 10px; }
+#discussion-panel.dp-collapsed .dp-subject,
+#discussion-panel.dp-collapsed .dp-brief,
+#discussion-panel.dp-collapsed .dp-who,
+#discussion-panel.dp-collapsed .dp-wait{ display: none; }
+/* Collapsed the card is a header row and a button row; the grip has nothing to grab. */
+#discussion-panel.dp-collapsed .dp-resize{ display: none; }
+.dp-chev{ cursor: pointer; user-select: none; opacity: .7; margin-right: 6px; }
+.dp-head{
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  /* A full-width band: the negative margins cancel the panel's own padding. */
+  margin: -8px -12px 6px;
+  padding: 6px 12px;
+  background: var(--vscode-titleBar-activeBackground, rgba(128,128,128,.16));
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
+  border-radius: 7px 7px 0 0;
+}
+#discussion-panel.dp-collapsed .dp-head{ margin: -4px -10px 4px; padding: 4px 10px; }
+.dp-subject{ opacity: .85; margin-bottom: 2px; }
+.dp-who{ opacity: .6; font-size: 11px; margin-bottom: 6px; }
+.sb-title{
+  flex: 1;
+  min-width: 0;
+  margin-right: 8px;
+  font-size: 12px;
+  opacity: .75;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dp-brief{
+  white-space: pre-wrap;
+  margin: 0 0 8px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  /* The summary takes the free height and scrolls; the header and the bar never do. */
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+.dp-wait{ opacity: .7; margin-bottom: 8px; flex-shrink: 0; }
+.dp-head, .dp-subject, .dp-who{ flex-shrink: 0; }
+.dp-bar{ display: flex; gap: 8px; justify-content: flex-end; margin-top: auto; flex-shrink: 0; }
+.dp-btn{
+  cursor: pointer;
+  border: 1px solid var(--vscode-button-border, transparent);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.dp-btn.dp-stop{
+  background: var(--vscode-errorForeground, #c14a4a);
+  color: var(--vscode-button-foreground, #fff);
+  border-color: transparent;
+}
+/* The one action that ends the relay: it reads as primary, not as a disabled outline. */
+.dp-btn.dp-finish{
+  background: #d97706;
+  color: #fff;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+#discuss-picker{
+  position: fixed;
+  inset: 0;
+  /* Above the sessions drawer (200/201) and the settings overlay (300): a dialog that can be
+     clicked past is not modal, and a session switch underneath would start the discussion from
+     the wrong source. */
+  z-index: 600;
+  background: rgba(0,0,0,.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dsp-box{
+  width: min(520px, 90vw);
+  max-height: 70vh;
+  overflow: auto;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dsp-title{ font-weight: 600; }
+.dsp-subj{
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-input-border, rgba(128,128,128,.4));
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+  resize: vertical;
+  min-height: 46px;
+}
+.dsp-list{ display: flex; flex-direction: column; gap: 2px; }
+.dsp-row{
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.dsp-row:hover{ background: var(--vscode-list-hoverBackground, rgba(128,128,128,.15)); }
+.dsp-cancel{
+  align-self: flex-end;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
+  border-radius: 4px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
