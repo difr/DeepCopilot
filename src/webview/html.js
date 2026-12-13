@@ -5,14 +5,20 @@ const vscode = require('vscode');
 const { t } = require('../utils/strings');
 
 function buildWebviewHtml(webview, extensionUri, build) {
-    const cssUri      = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'chat.css'));
-    const jsUri       = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'chat.js'));
+    // Reinstalling the same version keeps the same resource URI, and the webview then serves the
+    // previous script and stylesheet from its cache — the panel runs old code after an install.
+    // A build stamp in the query makes every build a new URL.
+    const assetV = encodeURIComponent((build && (build.when || build.version)) || 'dev');
+    const assetUri = (folder, file) =>
+        webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, folder, file)) + '?v=' + assetV;
+    const cssUri      = assetUri('media', 'chat.css');
+    const jsUri       = assetUri('media', 'chat.js');
     const logoUri     = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'imgs', 'logo_black_bg.png'));
     const welcomeLogoUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'imgs', 'logo_black_bg.png'));
-    const codiconUri  = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'codicon.css'));
-    const katexCssUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'katex.min.css'));
-    const katexJsUri  = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'katex.min.js'));
-    const dompurifyUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'purify.min.js'));
+    const codiconUri  = assetUri('media', 'codicon.css');
+    const katexCssUri = assetUri('media', 'katex.min.css');
+    const katexJsUri  = assetUri('media', 'katex.min.js');
+    const dompurifyUri = assetUri('media', 'purify.min.js');
     const locale  = 'en';
     const buildLabel = build && build.version
         ? 'v' + build.version + (build.when ? ' · build ' + build.when + ' UTC' : '')

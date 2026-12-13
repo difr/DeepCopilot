@@ -208,7 +208,7 @@ function usageEvents(events) {
         ok('the assistant tool call is recorded', !!asstCalls && asstCalls.tool_calls[0].function.name === 'read_file',
             asstCalls ? JSON.stringify(asstCalls.tool_calls).slice(0, 120) : '(none)');
         const saved = w.persisted[w.persisted.length - 1];
-        ok('the turn is persisted with its answer', !!saved && saved.asst === 'WorkingDone.', saved && saved.asst);
+        ok('the turn is persisted with its answer', !!saved && saved.asst === 'Working\n\nDone.', saved && saved.asst);
         ok('the saved history carries the whole turn', !!saved && saved.apiLen === 5, saved && String(saved.apiLen));
         ok('both requests are charged once', !!saved && saved.usage && saved.usage.total_tokens === 330,
             saved && JSON.stringify(saved.usage));
@@ -219,7 +219,7 @@ function usageEvents(events) {
         // The <ask> gate holds text back until it is finished; a gate the caller and the stream do
         // not share swallows the reply instead of showing it.
         const streamed = w.events.filter((e) => e.type === 'replyDelta').map((e) => e.text).join('');
-        ok('the streamed text reaches the webview', streamed === 'WorkingDone.', JSON.stringify(streamed));
+        ok('the streamed text reaches the webview', streamed === 'Working\n\nDone.', JSON.stringify(streamed));
     }
 
     /* ── 2. An abort mid-stream ends the turn without an error card ─────────────────────────── */
@@ -288,7 +288,7 @@ function usageEvents(events) {
         const third = JSON.stringify(requests[2].messages);
         ok('the job result reaches the model', third.includes('deepseek-job-9') && third.includes('Exit code: 0'),
             third.slice(0, 200));
-        ok('the final answer is kept', w.persisted[w.persisted.length - 1].asst === 'Started it.Done, exit 0.',
+        ok('the final answer is kept', w.persisted[w.persisted.length - 1].asst === 'Started it.\n\nDone, exit 0.',
             w.persisted[w.persisted.length - 1].asst);
     }
 

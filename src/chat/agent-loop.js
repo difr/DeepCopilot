@@ -1054,6 +1054,9 @@ class AgentLoop {
         // set of tags may reach the webview as text here either.
         const forceGate = new AskGate();
         const forceHandoffGate = new HandoffGate();
+        // Same separator rule as a normal request: the forced answer follows whatever the last
+        // iteration wrote, and the two would otherwise read as one glued paragraph.
+        let forceSep = true;
         // Deliberately not saved as the session snapshot: this request carries the stop
         // instruction and drops the tool set, so it is not the shape a compaction has to
         // replay. The iteration above left a snapshot of the real request in place, and it
@@ -1062,6 +1065,10 @@ class AgentLoop {
             { provider, apiKey, baseUrl, messages: finalMsgs, model, noTools: true },
             {
                 onDelta:    t => {
+                    if (forceSep) {
+                        forceSep = false;
+                        if (t && run.reply.asst && !/\n\s*$/.test(run.reply.asst) && !/^\s*\n/.test(t)) t = '\n\n' + t;
+                    }
                     tail += t; run.reply.asst += t;
                     const visible = forceHandoffGate.push(forceGate.push(t));
                     if (visible) this._postToRun(run, { type: 'replyDelta', text: visible });
@@ -1126,11 +1133,20 @@ class AgentLoop {
         postProgress('waiting_first_token');
 
         let _gotFirstToken = false;
+        // A tool call ends one request and the next answer starts a new one; concatenating their
+        // text glued the paragraphs together in the stored reply ("…renderInline.Нашёл: …").
+        let _sepPending = true;
         const { toolCalls, usage, sentMessages } = await streamChat(
             { provider, apiKey, baseUrl, messages, model, noTools: askMode, tools: chatTools },
             {
                 onDelta: (delta) => {
                     if (!_gotFirstToken) { _gotFirstToken = true; postProgress('streaming'); }
+                    if (_sepPending) {
+                        _sepPending = false;
+                        if (delta && run.reply.asst && !/\n\s*$/.test(run.reply.asst) && !/^\s*\n/.test(delta)) {
+                            delta = '\n\n' + delta;
+                        }
+                    }
                     assistantText += delta; run.reply.asst += delta;
                     onText(delta);
                 },

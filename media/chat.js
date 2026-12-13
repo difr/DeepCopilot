@@ -973,7 +973,11 @@
        containing ``` into one code.ic and leaves the placeholder inside it. */
     finalHtml = finalHtml.replace(/\uE000IC(\d+)\uE000/g, function(_, idx){
       var raw = inlineCode[+idx] || "";
-      return "<code class=\"ic\">" + escHtml(raw.replace(/^`+/, "").replace(/`+$/, "")) + "</code>";
+      /* A backticked path is a file reference, not code: it becomes the same clickable link
+         renderInline would have produced if it had seen the span. */
+      var esc = escHtml(raw.replace(/^`+/, "").replace(/`+$/, ""));
+      var fm = esc.match(new RegExp("^(" + FILE_LINK_PATH_RE + ")(?::(\\d+)(?::(\\d+))?)?$"));
+      return fm ? makeFileLink(fm[1], fm[2], fm[3]) : "<code class=\"ic\">" + esc + "</code>";
     });
     /* A fenced block parked mid-block survives into quotes and list items as well, so the
        restore happens once over the whole output rather than per paragraph. */
