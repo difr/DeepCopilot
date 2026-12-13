@@ -2,9 +2,10 @@
 'use strict';
 
 const cp     = require('child_process');
+const fs     = require('fs');
 const vscode = require('vscode');
 
-const { wsRoot } = require('../utils/paths');
+const { wsRoot, resolvePath, findContainingFolder } = require('../utils/paths');
 const { t, tf }      = require('../utils/strings');
 const { APPROVAL_TIMEOUT_S } = require('../utils/approval-window');
 const { truncate } = require('./utils');
@@ -212,7 +213,7 @@ function _looksLongRunning(cmd) {
  * "running" result if shell integration is unavailable, matching the
  * `run_shell_bg` poll-and-read pattern.
  */
-async function _runInVscodeTerminal(command, ctx, timeoutMs) {
+async function _runInVscodeTerminal(command, ctx, timeoutMs, cwd) {
     const { addActiveBgJob, onBgJobEnded, offBgJobEnded, markSyncReturnedJob } =
         require('./terminal-monitor');
 
@@ -220,7 +221,7 @@ async function _runInVscodeTerminal(command, ctx, timeoutMs) {
     const jobId   = _uniqueRunShellTerminalName();
     let terminal;
     try {
-        terminal = vscode.window.createTerminal({ name: jobId });
+        terminal = vscode.window.createTerminal({ name: jobId, cwd });
     } catch (e) {
         return { command, exitCode: null, stdout: '', stderr: '', truncated: false, text: `Error: ${e.message}` };
     }
@@ -338,8 +339,36 @@ async function _runInVscodeTerminal(command, ctx, timeoutMs) {
     });
 }
 
+/**
+ * Resolve the optional `cwd` argument: relative to the workspace root, inside it, existing, and a
+ * directory. Returns `{cwd, rel}` on success and `{error}` with a readable message otherwise.
+ * Exported for `run_shell_bg`, which needs the same guarantees for its terminal.
+ */
+function resolveCwd(raw) {
+    const wanted = String(raw || '').trim();
+    const root = wsRoot();
+    if (!wanted) return { cwd: root, rel: '' };
+    const abs = resolvePath(wanted);
+    /* Multi-root aware: the folder that contains the path also decides its display name. Slicing
+       the string by the first folder's length produced garbage like `\api` for a path in the
+       second one. */
+    const hit = findContainingFolder(abs);
+    if (!hit) return { error: tf('cwdOutside', { p: wanted }) };
+    try {
+        if (!fs.statSync(abs).isDirectory()) return { error: tf('cwdNotDir', { p: wanted }) };
+    } catch (e) {
+        return { error: e && e.code === 'EACCES' ? tf('cwdNotAccessible', { p: wanted }) : tf('cwdMissing', { p: wanted }) };
+    }
+    return { cwd: abs, rel: hit.rel };
+}
+
 async function toolRunShell(args, ctx = {}) {
     const command = args.command || '';
+    /* A subdirectory is passed as `cwd`, never prefixed with `cd`: the path is resolved once,
+       checked against the workspace, and the process starts there. */
+    const cwdPick = resolveCwd(args.cwd);
+    if (cwdPick.error) return cwdPick.error;
+    const where = cwdPick.rel ? ` (cwd: ${cwdPick.rel})` : '';
     /* Recorded so the result says whether the user had to approve this command: a silent run
        and an approved one look identical otherwise. */
     let approvalNote = null;
@@ -365,10 +394,10 @@ async function toolRunShell(args, ctx = {}) {
             /* The chat card is preferred: it shows the whole command. The modal stays as a
                fallback for callers that have no webview behind them (sub-agents). */
             const answer = typeof ctx.approveDangerous === 'function'
-                ? await ctx.approveDangerous(command, ctx.abortSignal)
-                : (await confirmDangerous(command, ctx.abortSignal) ? 'session' : false);
-            if (answer === 'timeout') return `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}`;
-            if (!answer) return `${t('dangerBlocked')}\n\nCommand: ${command}`;
+                ? await ctx.approveDangerous(command + where, ctx.abortSignal)
+                : (await confirmDangerous(command + where, ctx.abortSignal) ? 'session' : false);
+            if (answer === 'timeout') return `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}${where}`;
+            if (!answer) return `${t('dangerBlocked')}\n\nCommand: ${command}${where}`;
             /* 'once' means this run only: nothing is remembered, so the same command asks again
                next time. 'session' is the explicit "do not ask again" answer. */
             approvalNote = answer === 'session' ? 'session' : 'once';
@@ -416,7 +445,7 @@ async function toolRunShell(args, ctx = {}) {
         const { toolRunShellBg } = require('./bg-shell');
         let bgResult;
         try {
-            bgResult = await toolRunShellBg({ command }, ctx);
+            bgResult = await toolRunShellBg({ command, cwd: args.cwd }, ctx);
         } catch (e) {
             try { Logger.info('SHELL_AUTO_BG_REDIRECT', { command, matched, error: e && e.message }); } catch {}
             throw e;
@@ -440,7 +469,7 @@ async function toolRunShell(args, ctx = {}) {
 
     if (inTerminal) {
         try { Logger.info('SHELL_MODE', { mode: 'terminal', command, force_foreground: args.force_foreground === true, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
-        return _runInVscodeTerminal(command, ctx, timeoutMs);
+        return _runInVscodeTerminal(command, ctx, timeoutMs, cwdPick.cwd);
     }
     try { Logger.info('SHELL_MODE', { mode: 'silent', command, force_foreground: args.force_foreground === true, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
 
@@ -448,7 +477,7 @@ async function toolRunShell(args, ctx = {}) {
         let proc;
         try {
             proc = cp.spawn(command, [], {
-                cwd: wsRoot(),
+                cwd: cwdPick.cwd,
                 shell: true,
                 windowsHide: true,
                 env: process.env,
@@ -608,4 +637,4 @@ async function toolRunShell(args, ctx = {}) {
     });
 }
 
-module.exports = { toolRunShell, isDangerous, confirmDangerous, _normCmd, _dangerCmdApprovals };
+module.exports = { toolRunShell, resolveCwd, isDangerous, confirmDangerous, _normCmd, _dangerCmdApprovals };

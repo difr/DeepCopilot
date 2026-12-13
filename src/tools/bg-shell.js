@@ -51,6 +51,11 @@ function _uniqueJobId() {
 async function toolRunShellBg(args, ctx = {}) {
     const command = (args.command || '').trim();
     if (!command) return JSON.stringify({ error: 'empty_command', hint: 'Provide a non-empty command.' });
+    /* Same guarantees as run_shell, and before the card: the user has to see where the command runs
+       before deciding, not after. */
+    const cwdPick = require('./shell').resolveCwd(args.cwd);
+    if (cwdPick.error) return JSON.stringify({ error: 'bad_cwd', hint: cwdPick.error });
+    const where = cwdPick.rel ? ` (cwd: ${cwdPick.rel})` : '';
 
     // ── Dangerous-command gate (mirrors shell.js logic) ──────────────────
     if (isDangerous(command)) {
@@ -70,10 +75,10 @@ async function toolRunShellBg(args, ctx = {}) {
                modal only as a fallback. The modal cannot expire, so a dangerous background
                command used to park the turn with no way out except clicking. */
             const answer = typeof ctx.approveDangerous === 'function'
-                ? await ctx.approveDangerous(command, ctx.abortSignal)
-                : (await confirmDangerous(command, ctx.abortSignal) ? 'session' : false);
-            if (answer === 'timeout') return JSON.stringify({ error: 'blocked', hint: `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}` });
-            if (!answer) return JSON.stringify({ error: 'blocked', hint: `${t('dangerBlocked')}\n\nCommand: ${command}` });
+                ? await ctx.approveDangerous(command + where, ctx.abortSignal)
+                : (await confirmDangerous(command + where, ctx.abortSignal) ? 'session' : false);
+            if (answer === 'timeout') return JSON.stringify({ error: 'blocked', hint: `${tf('dangerBlockedTimeout', { s: APPROVAL_TIMEOUT_S })}\n\nCommand: ${command}${where}` });
+            if (!answer) return JSON.stringify({ error: 'blocked', hint: `${t('dangerBlocked')}\n\nCommand: ${command}${where}` });
             if (answer === 'session') _dangerCmdApprovals.add(cacheKey);
         }
     }
@@ -81,7 +86,7 @@ async function toolRunShellBg(args, ctx = {}) {
     // ── Create named terminal and send the command ────────────────────────
     const jobId = _uniqueJobId();
     const adaptedCommand = _adaptCommandForShell(command);
-    const cwdPath = (args.cwd || '').trim() || undefined;
+    const cwdPath = cwdPick.cwd;
     let terminal;
     try {
         terminal = vscode.window.createTerminal({ name: jobId, cwd: cwdPath });

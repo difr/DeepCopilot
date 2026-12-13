@@ -173,6 +173,10 @@ const STRINGS = {
     discussNotFound:      'Session "{name}" not found in this folder',
     discussBusy:          'The session is still working — wait for its turn to finish',
     discussPeerGone:      'That session no longer exists',
+    cwdMissing:           'cwd does not exist — {p}',
+    cwdNotDir:            'cwd is not a directory — {p}',
+    cwdOutside:           'Refused: cwd is outside the workspace — {p}',
+    cwdNotAccessible:     'cwd is not accessible — {p}',
 };
 
 function t(key) {

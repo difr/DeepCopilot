@@ -575,7 +575,7 @@ class ToolExecutor {
            one command and let the two answers disagree. */
         if (name === 'run_shell' && approvalMode === 'manual' && !skipApproval &&
             !require('../tools/shell').isDangerous(String(args.command || ''))) {
-            const answer = await this.requestApproval(`${t('runCmdLabel')}${args.command}`, abortSignal);
+            const answer = await this.requestApproval(`${t('runCmdLabel')}${args.command}${args.cwd ? ` (cwd: ${args.cwd})` : ''}`, abortSignal);
             if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
             if (!answer) return t('deniedByUser');
             approvalNote = 'once';
