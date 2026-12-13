@@ -53,9 +53,20 @@ async function toolRunShellBg(args, ctx = {}) {
     if (!command) return JSON.stringify({ error: 'empty_command', hint: 'Provide a non-empty command.' });
     /* Same guarantees as run_shell, and before the card: the user has to see where the command runs
        before deciding, not after. */
-    const cwdPick = require('./shell').resolveCwd(args.cwd);
+    const shell = require('./shell');
+    const cwdPick = shell.resolveCwd(args.cwd);
     if (cwdPick.error) return JSON.stringify({ error: 'bad_cwd', hint: cwdPick.error });
     const where = cwdPick.rel ? ` (cwd: ${cwdPick.rel})` : '';
+    /* The same command may still be running after a run_shell timeout: starting it again through
+       this tool would defeat the guard that only watches run_shell. */
+    const dup = shell.findDuplicateRun(shell._detachedRuns, shell._runKeyOf(command, cwdPick.cwd), shell._isAlive);
+    if (dup) {
+        return JSON.stringify({
+            error: 'already_running',
+            hint: `This command${where} is still running as PID ${dup.pid} — do not start a second copy. `
+                + `Wait for it, or stop it: taskkill /PID ${dup.pid} (Windows) or kill ${dup.pid}.`,
+        });
+    }
 
     // ── Dangerous-command gate (mirrors shell.js logic) ──────────────────
     if (isDangerous(command)) {

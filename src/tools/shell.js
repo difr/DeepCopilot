@@ -50,6 +50,56 @@ function _decodeShellChunk(chunk) {
 const _dangerCmdApprovals = new Set();
 function _normCmd(cmd) { return String(cmd || '').replace(/\s+/g, ' ').trim(); }
 
+// ─── Detached runs ──────────────────────────────────────────────────────────
+// A timed-out command is not killed. The registry remembers what was left running so a repeat of
+// the same command answers with the live PID instead of starting a second copy.
+const _detachedRuns = new Map();   // normalized command -> { pid, at }
+
+/** "30s" or "2 min" — the old round(minutes) printed "0 min" for a sub-minute timeout. */
+function _fmtDur(ms) {
+    const s = Math.round(Number(ms || 0) / 1000);
+    if (s < 60) return `${s}s`;
+    return `${Math.round(s / 60)} min`;
+}
+
+/** What the model reads when a silent command outlives its timeout. */
+function _timeoutTextSilent({ timeoutMs, pid, silentSec }) {
+    const stop = pid ? `taskkill /PID ${pid} (Windows) or kill ${pid}` : 'stop the process';
+    return [
+        `[run_shell] Still running after ${_fmtDur(timeoutMs)} — the process was NOT killed.`,
+        `PID ${pid || 'unknown'}, no output for ${silentSec}s. This call no longer captures its output.`,
+        `Do not run the same command again. Wait for it, or stop it: ${stop}.`,
+        'Work of this length belongs in run_shell_bg from the start, not after the fact.',
+    ].join('\n');
+}
+
+/** What the model reads when a visible terminal outlives its timeout. */
+function _timeoutTextTerminal({ jobId, timeoutMs }) {
+    return [
+        `[run_shell] Still running in terminal "${jobId}" after ${_fmtDur(timeoutMs)} — the process was NOT killed.`,
+        `Read it with read_terminal (terminal: "${jobId}"); do not start it again.`,
+    ].join('\n');
+}
+
+/** Registry key: the same command in another directory is a different job. */
+function _runKeyOf(command, cwd) {
+    return _normCmd(command) + '\u0000' + String(cwd || '');
+}
+
+function _isAlive(pid) {
+    if (!pid) return false;
+    try { process.kill(pid, 0); return true; }
+    catch (e) { return !!(e && e.code === 'EPERM'); }
+}
+
+/** A live detached entry for this key, or null. A dead pid is dropped on sight. */
+function findDuplicateRun(map, key, isAlive) {
+    const hit = map.get(key);
+    if (!hit) return null;
+    if (!isAlive(hit.pid)) { map.delete(key); return null; }
+    return hit;
+}
+
 // ─── Dangerous-command detection ─────────────────────────────────────────────
 
 const DANGEROUS_PATTERNS = [
@@ -162,49 +212,6 @@ function _win32InlineScriptHint(command) {
         + 'separator — the script likely did NOT run as intended (this is the usual cause of '
         + '"exit 0 with no output"). Write the code to a temporary file and execute that file '
         + 'instead (e.g. write_file then `python tmp.py`), or pass a single-line command.';
-}
-
-// ─── long-running command heuristic ──────────────────────────────────────────
-// The model frequently picks run_shell even for training jobs / dev servers,
-// then complains the 30s timeout fires. Auto-detect obvious long-runners and
-// transparently route them to run_shell_bg so the user doesn't have to babysit
-// tool selection. This is intentionally conservative — we only match patterns
-// that are almost never "quick" commands.
-const LONG_RUNNING_PATTERNS = [
-    // ML / training scripts
-    /\b--epochs?\b/i,
-    /\b--num-?epochs?\b/i,
-    /\b--n-?epochs?\b/i,
-    /\b(train|training|finetune|fine-?tune|pretrain)\.py\b/i,
-    /\b(python|python3)\s+\S*train[^\s]*\.py\b/i,
-    /\bpython\s+-m\s+(torch\.distributed|accelerate|deepspeed|trl|transformers)\b/i,
-    /\btorchrun\b/i,
-    /\baccelerate\s+launch\b/i,
-    /\bdeepspeed\b/i,
-
-    // Dev servers / watchers
-    /\bnpm\s+(run\s+)?(dev|start|serve|watch)\b/i,
-    /\bpnpm\s+(run\s+)?(dev|start|serve|watch)\b/i,
-    /\byarn\s+(dev|start|serve|watch)\b/i,
-    /\bvite(\s+(dev|serve|preview))?\b/i,
-    /\bnext\s+(dev|start)\b/i,
-    /\bnuxt\s+(dev|start)\b/i,
-    /\bnodemon\b/i,
-    /\b(uvicorn|gunicorn|hypercorn|daphne)\b/i,
-    /\bflask\s+run\b/i,
-    /\bpython\s+manage\.py\s+runserver\b/i,
-    /\bjupyter\s+(lab|notebook|server)\b/i,
-    /\btensorboard\b/i,
-
-    // Builds known to run for several minutes
-    /\bcargo\s+build\b/i,
-    /\bdocker\s+build\b/i,
-    /\bdocker\s+compose\s+(up|build)\b/i,
-];
-
-function _looksLongRunning(cmd) {
-    const s = String(cmd || '');
-    return LONG_RUNNING_PATTERNS.some((re) => re.test(s));
 }
 
 /**
@@ -330,10 +337,7 @@ async function _runInVscodeTerminal(command, ctx, timeoutMs, cwd) {
                 truncated:  false,
                 background: true,
                 terminalName: jobId,
-                text: truncate(
-                    `[run_shell] Command still running in terminal "${jobId}" after ${timeoutMs}ms — control handed back.\n` +
-                    `Use read_terminal(terminal: "${jobId}") to poll output.`,
-                ),
+                text: truncate(_timeoutTextTerminal({ jobId, timeoutMs })),
             });
         }, timeoutMs);
     });
@@ -369,6 +373,15 @@ async function toolRunShell(args, ctx = {}) {
     const cwdPick = resolveCwd(args.cwd);
     if (cwdPick.error) return cwdPick.error;
     const where = cwdPick.rel ? ` (cwd: ${cwdPick.rel})` : '';
+    /* The same command may still be running as a detached process from an earlier timeout. */
+    const runKey = _runKeyOf(command, cwdPick.cwd);
+    const dup = findDuplicateRun(_detachedRuns, runKey, _isAlive);
+    if (dup) {
+        return `[run_shell] Refused: this command is still running as PID ${dup.pid} `
+            + `(detached ${Math.round((Date.now() - dup.at) / 1000)}s ago by an earlier timeout). `
+            + 'It was not started again. Wait for it, or stop it: '
+            + `taskkill /PID ${dup.pid} (Windows) or kill ${dup.pid}.`;
+    }
     /* Recorded so the result says whether the user had to approve this command: a silent run
        and an approved one look identical otherwise. */
     let approvalNote = null;
@@ -433,45 +446,11 @@ async function toolRunShell(args, ctx = {}) {
     else if (typeof args.mode === 'string')    inTerminal = args.mode.toLowerCase() === 'terminal';
     else                                       inTerminal = settingMode === 'terminal';
 
-    // ── Long-running auto-redirect ──────────────────────────────────────
-    // Deterministic safety net: regardless of which tool the model picked,
-    // if the command obviously won't finish inside a 60s window, route to
-    // run_shell_bg so it lands in a named terminal with shell integration
-    // and the agent gets a proper completion notification.
-    //
-    // Opt-out: args.force_foreground === true (explicit override).
-    if (!args.force_foreground && _looksLongRunning(command)) {
-        const matched = LONG_RUNNING_PATTERNS.filter(re => re.test(command)).map(re => re.source);
-        const { toolRunShellBg } = require('./bg-shell');
-        let bgResult;
-        try {
-            bgResult = await toolRunShellBg({ command, cwd: args.cwd }, ctx);
-        } catch (e) {
-            try { Logger.info('SHELL_AUTO_BG_REDIRECT', { command, matched, error: e && e.message }); } catch {}
-            throw e;
-        }
-        let jobId;
-        try {
-            const parsed = typeof bgResult === 'string' ? JSON.parse(bgResult) : bgResult;
-            jobId = parsed && parsed.jobId;
-        } catch {}
-        try { Logger.info('SHELL_AUTO_BG_REDIRECT', { command, requestedTimeoutMs: requestedTimeout, matched, jobId }); } catch {}
-        // toolRunShellBg returns a JSON string; surface it as-is so the model
-        // sees the jobId / status / early-exit details unchanged.
-        return typeof bgResult === 'string'
-            ? bgResult
-            : JSON.stringify({
-                ...bgResult,
-                autoRedirected: true,
-                hint: `[run_shell] Detected long-running command — automatically delegated to run_shell_bg. The "Long-running tasks" section of the system prompt says how to hand the turn back.`,
-            });
-    }
-
     if (inTerminal) {
-        try { Logger.info('SHELL_MODE', { mode: 'terminal', command, force_foreground: args.force_foreground === true, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
+        try { Logger.info('SHELL_MODE', { mode: 'terminal', command, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
         return _runInVscodeTerminal(command, ctx, timeoutMs, cwdPick.cwd);
     }
-    try { Logger.info('SHELL_MODE', { mode: 'silent', command, force_foreground: args.force_foreground === true, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
+    try { Logger.info('SHELL_MODE', { mode: 'silent', command, in_terminal: args.in_terminal === true, timeout_ms: timeoutMs }); } catch {}
 
     return new Promise((resolve) => {
         let proc;
@@ -487,6 +466,13 @@ async function toolRunShell(args, ctx = {}) {
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
         } catch (e) { return resolve(`Error: ${e.message}`); }
+
+        /* Two things outlive this call when it times out: the process and its registry entry. */
+        const _runKey = _runKeyOf(command, cwdPick.cwd);
+        proc.on('close', () => {
+            const e = _detachedRuns.get(_runKey);
+            if (e && e.pid === proc.pid) _detachedRuns.delete(_runKey);
+        });
 
         let stdoutBuf = '';
         let stderrBuf = '';
@@ -519,6 +505,8 @@ async function toolRunShell(args, ctx = {}) {
             const partialErr = truncate(stderrBuf.replace(/\s+$/, ''), MAX_STDOUT);
             const silentSec  = Math.round((Date.now() - lastOutputAt) / 1000);
             try { Logger.info('SHELL_TIMEOUT_BACKGROUND', { pid: proc.pid ?? null, timeoutMs, silentSec, command }); } catch {}
+            /* Remember it: a repeat of the same command must not start a second copy. */
+            if (proc.pid) _detachedRuns.set(_runKey, { pid: proc.pid, at: Date.now() });
             settle({
                 command,
                 exitCode:   null,
@@ -528,9 +516,7 @@ async function toolRunShell(args, ctx = {}) {
                 background: true,
                 pid:        proc.pid ?? null,
                 text: truncate(
-                    `[run_shell] Command still running after ${timeoutMs}ms — control handed back.\n` +
-                    `PID: ${proc.pid ?? 'unknown'} | silent for: ${silentSec}s\n` +
-                    `Tip: for tasks longer than ${Math.round(timeoutMs / 60000)} min, use run_shell_bg instead.\n` +
+                    _timeoutTextSilent({ timeoutMs, pid: proc.pid ?? null, silentSec }) + '\n' +
                     (partialOut ? `\n--- partial stdout ---\n${partialOut}` : '') +
                     (partialErr ? `\n--- partial stderr ---\n${partialErr}` : ''),
                 ),
@@ -562,6 +548,8 @@ async function toolRunShell(args, ctx = {}) {
 
         const onAbort = () => {
             killedByAbort = true;
+            const e = _detachedRuns.get(_runKey);
+            if (e && e.pid === proc.pid) _detachedRuns.delete(_runKey);
             try { proc.kill('SIGTERM'); } catch {}
         };
         if (abortSignal) {
@@ -637,4 +625,6 @@ async function toolRunShell(args, ctx = {}) {
     });
 }
 
-module.exports = { toolRunShell, resolveCwd, isDangerous, confirmDangerous, _normCmd, _dangerCmdApprovals };
+module.exports = { toolRunShell, resolveCwd, isDangerous, confirmDangerous, _normCmd, _dangerCmdApprovals,
+                   _fmtDur, _timeoutTextSilent, _timeoutTextTerminal, findDuplicateRun, _detachedRuns,
+                   _runKeyOf, _isAlive };
