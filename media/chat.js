@@ -2952,6 +2952,18 @@
     autosize(); detectTrigger(); commitHashRefArgs();
   });
   inp.addEventListener("blur", function(){ setTimeout(hidePop, 150); });
+  /* Switching back to the chat tab or another window leaves the document with body as the
+     active element, swallowing the first keystrokes; give the caret back to the composer. */
+  function refocusComposer(){
+    var ae = document.activeElement;
+    if (ae === document.body || ae === document.documentElement) {
+      try { inp.focus(); } catch (_) {}
+    }
+  }
+  window.addEventListener("focus", refocusComposer);
+  document.addEventListener("visibilitychange", function(){
+    if (document.visibilityState === "visible") refocusComposer();
+  });
   inp.addEventListener("keydown", function(e){
     /* ── History recall: Alt+ArrowUp / Alt+ArrowDown walk the whole prompt history from any
           caret position and even with the popover open (the walk closes it); a step past the
@@ -3929,6 +3941,9 @@
         if (activeSessionId) _sessionTimerMap[activeSessionId] = _savedTs;
       }
       renderSessions(); ascroll();
+      /* The session list took the click; put the caret back into the composer so the user can
+         type straight away. */
+      setTimeout(function(){ try { inp.focus(); } catch (_) {} }, 0);
     } else if (m.type === "fileSearchResults"){
       // Merge file suggestions into the current @ popup
       if (popVisible && popKind === "at") {
