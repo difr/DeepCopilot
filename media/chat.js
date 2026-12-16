@@ -697,6 +697,7 @@
         "<span class=\"lang\">" + escHtml(c.L) + "</span>" +
         "<button class=\"cb-insert\" title=\"Insert into current file\">→ Insert</button>" +
         "<button class=\"cb-newfile\" title=\"Insert into new file\">→ Insert new</button>" +
+        "<button class=\"cb-run\" title=\"Run in terminal\">▶ Term</button>" +
         "<button class=\"cb-apply\" title=\"Apply patch to current file\">✔ Apply</button>" +
         "<button class=\"cb-copy\">⿻ Copy</button>" +
       "</div><code>" + highlighted + "</code>" +
@@ -743,6 +744,9 @@
     s = String(s || '');
     /* Collapse \r overwrites: keep the last segment on each \n-line */
     s = s.split('\n').map(function(line) {
+      /* CRLF: the \r before the \n is a line ending, not an overwrite — drop it first, or the
+         "last segment" is the empty string and the whole line disappears from the card. */
+      if (line.charAt(line.length - 1) === '\r') line = line.slice(0, -1);
       var parts = line.split('\r');
       return parts[parts.length - 1];
     }).join('\n');
@@ -1768,7 +1772,7 @@
     fetch_top:        { verb:"Fetched top",        icon:"codicon-cloud-download",kind:"read"   },
     run_shell:        { verb:"Ran",                icon:"codicon-terminal",      kind:"shell"  },
     run_shell_bg:     { verb:"Started",            icon:"codicon-terminal",      kind:"shell"  },
-    read_terminal:    { verb:"Read",               icon:"codicon-terminal-view-icon", kind:"shell" },
+    read_terminal:    { verb:"Read",               icon:"codicon-terminal",      kind:"shell"  },
     update_plan:      { verb:"Updated plan",       icon:"codicon-checklist",     kind:"plan"   },
     save_plan:        { verb:"Saved plan",         icon:"codicon-save",          kind:"plan"   },
     spawn_agent:      { verb:"Spawned",            icon:"codicon-robot",         kind:"agent"  },
@@ -1776,7 +1780,7 @@
     skill_create:     { verb:"Created",            icon:"codicon-add",           kind:"other"  },
     revert_last_turn: { verb:"Reverted",           icon:"codicon-discard",       kind:"write"  },
     get_diagnostics:  { verb:"Checked diagnostics",icon:"codicon-warning",       kind:"read"   },
-    get_editor_context: { verb:"Read editor",      icon:"codicon-editor",        kind:"read"   },
+    get_editor_context: { verb:"Read editor",      icon:"codicon-file-code",     kind:"read"   },
     git_status:       { verb:"Checked status",     icon:"codicon-source-control",kind:"read"   },
     git_diff:         { verb:"Diffed",             icon:"codicon-diff",          kind:"read"   },
     git_log:          { verb:"Read log",           icon:"codicon-history",       kind:"read"   },
@@ -3298,38 +3302,41 @@
       }
       ascroll();
     } else if (m.type === "toolStart"){
-      /* read_terminal renders as an expandable card, so polling the same terminal reuses one
-         card instead of flooding the feed. Everything else stays a lightweight prose line
-         (GH Copilot convention). */
-      var _cardTools = { read_terminal:1 };
-      if (_cardTools[m.name]) {
-        if (m.name === 'read_terminal') {
-          /* Reuse the existing card for the same terminal to prevent card flooding
-             during background-job polling loops (e.g. run_shell_bg + read_terminal). */
-          var _rtA = parseArgs(m.args);
-          var _rtKey = String(_rtA.terminal || '_active_');
-          var _prev = _readTermCardMap.get(_rtKey);
-          if (_prev && _prev.root && _prev.root.parentNode) {
-            /* Reset card to running state in-place */
-            _prev.root.classList.remove('ok', 'err');
-            _prev.root.classList.add('run');
-            if (_prev.status) _prev.status.textContent = '\u2026';
-            if (_prev.body) _prev.body.textContent = '';
-            _prev._startedAt = Date.now();
-            _prev._userToggled = false;
-            _prev.args = m.args;
-            /* Break current text segment — same effect as addToolCard */
-            if (cur && cur.classList && cur.classList.contains("seg")) cur.setAttribute("data-raw", curText || "");
-            cur = null; curText = "";
-            toolMap.set(m.id, _prev);
-            ascroll();
-          } else {
-            addToolCard(m.id, m.name, m.args);
-            var _rtRec = toolMap.get(m.id);
-            if (_rtRec) { _rtRec._rtKey = _rtKey; _readTermCardMap.set(_rtKey, _rtRec); }
+      /* read_terminal is a prose row like run_shell, and polling the same terminal reuses that
+         row instead of flooding the feed. */
+      if (m.name === 'read_terminal') {
+        var _rtA = parseArgs(m.args);
+        var _rtKey = String(_rtA.terminal || '_active_');
+        var _prev = _readTermCardMap.get(_rtKey);
+        /* Reuse only inside the reply being streamed right now. The map outlives a turn while
+           the bubble does not, so an unscoped match would update a row sitting in an older,
+           already-finished reply and leave the new one with no read row at all. */
+        var _rtBubble = ensureBubble();
+        if (_prev && _prev.root && _prev.root.parentNode
+            && _prev.root.closest && _prev.root.closest('.msgA') === _rtBubble) {
+          /* Reset the row to running state in place. The detail pane keeps its command line —
+             only the previous output is dropped. */
+          _prev.root.classList.remove('ok', 'err');
+          _prev.root.classList.add('run');
+          if (_prev.status) _prev.status.textContent = '\u2026';
+          if (_prev.body) {
+            var _rtOld = _prev.body.querySelectorAll('.final-out');
+            for (var _rtI = 0; _rtI < _rtOld.length; _rtI++) _rtOld[_rtI].remove();
           }
+          var _rtProse = _prev.root.querySelector('.tl-prose');
+          if (_rtProse) _rtProse.innerHTML = toolProseHtml(m.name, _rtA);
+          _prev._startedAt = Date.now();
+          _prev._userToggled = false;
+          _prev.args = m.args;
+          /* Break current text segment — same effect as addToolLine */
+          if (cur && cur.classList && cur.classList.contains("seg")) cur.setAttribute("data-raw", curText || "");
+          cur = null; curText = "";
+          toolMap.set(m.id, _prev);
+          ascroll();
         } else {
-          addToolCard(m.id, m.name, m.args);
+          addToolLine(m.id, m.name, m.args);
+          var _rtRec = toolMap.get(m.id);
+          if (_rtRec) { _rtRec._rtKey = _rtKey; _readTermCardMap.set(_rtKey, _rtRec); }
         }
       } else {
         /* Issue #162 Phase 0: reuse the existing placeholder created by an
@@ -3517,6 +3524,18 @@
             tc.body.appendChild(mdDiv);
             tc.root.classList.add("has-detail", "open");
             tc.body.style.display = "block";
+          } else if (tc.name === "read_terminal" || m.name === "read_terminal") {
+            /* Terminal output may still carry control sequences from the captured stream —
+               strip them for the pane. */
+            var rtPre = document.createElement("pre");
+            rtPre.className = "final-out";
+            rtPre.textContent = stripAnsi(out);
+            tc.body.appendChild(rtPre);
+            tc.root.classList.add("has-detail");
+            if (!tc._userToggled){
+              tc.root.classList.remove("open"); tc.body.style.display = "none";
+            }
+            if (tc._rtKey) _readTermCardMap.set(tc._rtKey, tc);
           } else {
             var plainPre = document.createElement("pre");
             plainPre.className = "final-out";
@@ -4601,6 +4620,7 @@
       return;
     }
     if (t.classList.contains("cb-term")){
+      t.blur();
       var preT = t.closest("pre.cb"); if (!preT) return;
       var codeT = decodeURIComponent(preT.getAttribute("data-code") || "");
       var langT = preT.getAttribute("data-lang") || "";
@@ -4610,6 +4630,7 @@
       return;
     }
     if (t.classList.contains("cb-run")){
+      t.blur();
       var preR = t.closest("pre.cb"); if (!preR) return;
       var codeR = decodeURIComponent(preR.getAttribute("data-code") || "");
       var langR = preR.getAttribute("data-lang") || "";

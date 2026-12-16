@@ -13,9 +13,16 @@
 const vscode = require('vscode');
 const { Logger } = require('../logger');
 
-// Per-terminal cap (most recent N executions kept) and per-execution byte cap.
+// Per-terminal cap (most recent N executions kept). Each execution keeps its output as lines:
+// a fixed head plus a rolling tail, so a long-running interactive program (sqlplus, a REPL, a
+// dev server) stays readable at its end instead of the stream being abandoned at the first cap.
+// Both sizes come from settings (`deepseekAgent.terminal.captureBytes` / `captureHeadBytes`).
 const MAX_EXECUTIONS_PER_TERMINAL = 20;
-const MAX_BYTES_PER_EXECUTION     = 64 * 1024;
+const MAX_BYTES_PER_EXECUTION     = 512 * 1024;
+const DEFAULT_CAPTURE_BYTES       = 512 * 1024;
+const DEFAULT_HEAD_BYTES          = 128 * 1024;
+const MIN_CAPTURE_BYTES           = 64 * 1024;
+const MAX_CAPTURE_BYTES           = 4 * 1024 * 1024;
 
 // terminalId (string, derived from Terminal object identity) -> Execution[]
 //   { id, command, cwd, exitCode, startedAt, endedAt, output, running }
@@ -175,6 +182,131 @@ function _isEnabled() {
     } catch { return true; }
 }
 
+function _captureConfig() {
+    let total = DEFAULT_CAPTURE_BYTES;
+    let head  = DEFAULT_HEAD_BYTES;
+    try {
+        const cfg = vscode.workspace.getConfiguration('deepseekAgent');
+        const t = Number(cfg.get('terminal.captureBytes'));
+        const h = Number(cfg.get('terminal.captureHeadBytes'));
+        if (Number.isFinite(t) && t > 0) total = Math.max(MIN_CAPTURE_BYTES, Math.min(MAX_CAPTURE_BYTES, Math.round(t)));
+        if (Number.isFinite(h) && h >= 0) head = Math.round(h);
+    } catch { /* defaults */ }
+    if (head > total - MIN_CAPTURE_BYTES) head = Math.max(0, total - MIN_CAPTURE_BYTES);
+    return { total, head };
+}
+
+// ─── control-sequence stripping (pure) ───────────────────────────────────────
+// The stream carries the terminal's own machinery: OSC markers from shell integration (633;…)
+// and cursor addressing that conhost emits while echoing interactive input (sqlplus). None of it
+// means anything to a reader, and it costs bytes and legibility. A sequence may be split across
+// chunks, so an unfinished tail is handed back as `carry` and glued to the next chunk.
+function _stripControls(s) {
+    let out = '';
+    let i = 0;
+    const len = s.length;
+    while (i < len) {
+        if (s[i] !== '\u001b') { out += s[i]; i++; continue; }
+        const next = s[i + 1];
+        if (next === undefined) return { out, carry: '\u001b' };
+        if (next === '[') {                      // CSI … final 0x40–0x7E
+            let j = i + 2;
+            while (j < len && s[j] >= '0' && s[j] <= '?') j++;
+            while (j < len && s[j] >= ' ' && s[j] <= '/') j++;
+            if (j >= len) return { out, carry: s.slice(i) };
+            if (s[j] >= '@' && s[j] <= '~') { i = j + 1; continue; }
+            i += 2; continue;
+        }
+        if (next === ']') {                      // OSC … BEL or ESC \
+            let j = i + 2;
+            while (j < len && s[j] !== '\u0007' && !(s[j] === '\u001b' && s[j + 1] === '\\')) j++;
+            if (j >= len) return { out, carry: s.slice(i) };
+            i = s[j] === '\u0007' ? j + 1 : j + 2;
+            continue;
+        }
+        if (next >= '0' && next <= '~') { i += 2; continue; }   // two-byte escape
+        i++;                                      // lone ESC — drop it
+    }
+    return { out, carry: '' };
+}
+
+/** One completed line: drop the CR of CRLF, and honour a bare CR as "rewrite this line". */
+function _cleanLine(line) {
+    let s = line.endsWith('\r') ? line.slice(0, -1) : line;
+    const i = s.lastIndexOf('\r');
+    if (i >= 0) s = s.slice(i + 1);
+    return s;
+}
+
+// ─── capture ring (pure) ─────────────────────────────────────────────────────
+// Lines are the unit. A line is never split between the head and the tail, and a line number is
+// assigned once and never reused — so a reader's cursor stays valid while the ring rolls under it.
+//   head[]     completed lines kept from the start (first `headLimit` bytes of the stream)
+//   tail[]     completed lines from the rolling end (last `tailBytes` up to `tailLimit`)
+//   pending    the line still being written; its number is totalLines + 1
+//   totalLines completed lines so far (line numbers are 1-based)
+//   dropped    lines discarded between head and tail
+//   escBuf     the tail of a control sequence split across chunks
+function _newCapture(cap) {
+    return {
+        capBytes:  cap.total,
+        headLimit: cap.head,
+        tailLimit: Math.max(0, cap.total - cap.head),
+        head: [], headBytes: 0, headClosed: cap.head <= 0,
+        tail: [], tailBytes: 0,
+        pending: '',
+        escBuf: '',
+        totalLines: 0,
+        dropped: 0,
+    };
+}
+
+function _captureLine(rec, line) {
+    rec.totalLines++;
+    if (!rec.headClosed) {
+        rec.head.push(line);
+        rec.headBytes += line.length + 1;
+        if (rec.headBytes >= rec.headLimit) rec.headClosed = true;
+        return;
+    }
+    rec.tail.push(line);
+    rec.tailBytes += line.length + 1;
+    while (rec.tailBytes > rec.tailLimit && rec.tail.length > 1) {
+        const gone = rec.tail.shift();
+        rec.tailBytes -= gone.length + 1;
+        rec.dropped++;
+    }
+}
+
+function _pushChunk(rec, chunk) {
+    const cleaned = _stripControls((rec.escBuf || '') + String(chunk || ''));
+    rec.escBuf = cleaned.carry;
+    const parts = (rec.pending + cleaned.out).split('\n');
+    /* The unfinished line keeps its raw CRs: a '\r' that ends a chunk is an overwrite waiting for
+       the next chunk, and cleaning it here would glue the frames together ("10%50%"). _cleanLine
+       runs on completion and on display (see _renderOutput / getRecentExecutions). */
+    rec.pending = parts.pop();
+    for (const line of parts) _captureLine(rec, _cleanLine(line));
+    /* A single line without a newline must not grow without bound either. */
+    if (rec.pending.length > rec.capBytes) {
+        _captureLine(rec, _cleanLine(rec.pending));
+        rec.pending = '';
+    }
+    if (rec.dropped > 0) rec.truncated = true;
+    rec._cache = null;
+}
+
+function _renderOutput(rec) {
+    const parts = [];
+    if (rec.head.length) parts.push(rec.head.join('\n'));
+    if (rec.dropped > 0) parts.push(`... [${rec.dropped} lines dropped] ...`);
+    if (rec.tail.length) parts.push(rec.tail.join('\n'));
+    let s = parts.join('\n');
+    const pend = rec.pending ? _cleanLine(rec.pending) : '';
+    if (pend) s = s ? `${s}\n${pend}` : pend;
+    return s;
+}
+
 function _push(terminal, execution) {
     let list = _buffers.get(terminal);
     if (!list) { list = []; _buffers.set(terminal, list); }
@@ -207,28 +339,29 @@ function start(context) {
                 exitCode:  null,
                 startedAt: Date.now(),
                 endedAt:   null,
-                output:    '',
                 running:   true,
                 truncated: false,
+                ..._newCapture(_captureConfig()),
+                _cache: null,
             };
+            /* `output` stays a plain string for the other readers (wake-scheduler, agent-loop,
+               bg-job events) — assembled from the head and the tail and cached per change. */
+            Object.defineProperty(rec, 'output', {
+                enumerable: true,
+                get() { if (rec._cache == null) rec._cache = _renderOutput(rec); return rec._cache; },
+            });
             _push(terminal, rec);
             // Register execution → rec mapping for precise end-event lookup.
             if (execution) _execToRec.set(execution, rec);
 
-            // Stream stdout/stderr into the record. read() yields strings.
-            // Break immediately once the byte cap is reached — continuing to
-            // iterate over a large stream wastes CPU with no benefit. Mark the
-            // record as `truncated` so consumers (e.g. the wake-scheduler's
-            // output_silent watcher) know the capture saturated and that a
-            // subsequent lack of growth does NOT mean the job went quiet.
+            // Read the stream for the whole life of the execution. Nothing here may stop early:
+            // the stream is one-shot, and abandoning it blinds read_terminal for good — that is
+            // what used to happen when a long-running interactive session filled the byte cap.
             try {
                 const stream = execution.read();
                 for await (const chunk of stream) {
-                    const remain = MAX_BYTES_PER_EXECUTION - rec.output.length;
-                    if (remain <= 0) { rec.truncated = true; break; }
                     const s = typeof chunk === 'string' ? chunk : String(chunk || '');
-                    if (s.length > remain) { rec.output += s.slice(0, remain); rec.truncated = true; }
-                    else { rec.output += s; }
+                    _pushChunk(rec, s);
                 }
             } catch (err) {
                 Logger.info('TERMINAL_MONITOR_READ_ERROR', { message: String(err && err.message || err) });
@@ -383,4 +516,5 @@ module.exports = {
     wasSyncReturned,
     MAX_EXECUTIONS_PER_TERMINAL,
     MAX_BYTES_PER_EXECUTION,
+    _cleanLine,
 };

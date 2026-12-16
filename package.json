@@ -232,7 +232,21 @@
         "deepseekAgent.terminal.captureHistory": {
           "type": "boolean",
           "default": true,
-          "description": "Allow the read_terminal tool to read your integrated terminal's recent output. When enabled, the extension keeps the last 20 commands' output for each terminal in memory (max 64KB each, not persisted, cleared on VS Code close). Requires Shell Integration (bash/zsh/fish/pwsh enabled by default; cmd.exe not supported)."
+          "description": "Allow the read_terminal tool to read your integrated terminal's recent output. When enabled, the extension keeps the last 20 commands' output for each terminal in memory (a fixed head plus a rolling tail, 512 KB each, not persisted, cleared on VS Code close). Requires Shell Integration (bash/zsh/fish/pwsh enabled by default; cmd.exe not supported)."
+        },
+        "deepseekAgent.terminal.captureBytes": {
+          "type": "number",
+          "default": 524288,
+          "minimum": 65536,
+          "maximum": 4194304,
+          "description": "How much output to keep per terminal command for read_terminal, in characters (default 524288 = 512 KB: a fixed head plus a rolling tail, so a long-running interactive session stays readable at its end). Applies to commands started after the change. Worst case is 20 commands per terminal."
+        },
+        "deepseekAgent.terminal.captureHeadBytes": {
+          "type": "number",
+          "default": 131072,
+          "minimum": 0,
+          "maximum": 1048576,
+          "description": "How much of the start of a command's output is kept fixed, in characters (default 131072 = 128 KB). The rest of captureBytes rolls: the newest lines always stay. Applies to commands started after the change."
         },
         "deepseekAgent.maxIterations": {
           "type": "number",

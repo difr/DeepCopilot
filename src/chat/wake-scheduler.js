@@ -136,7 +136,13 @@ function _readJobOutput(jobId) {
     const term = findTerminalByName(jobId);
     if (!term) return null;
     const recs = getRecentExecutions(term, 20);
-    let text = recs.map(r => r.output || '').join('\n');
+    // Each record can now hold up to 512 KB; cap each one before joining, or a 20-record
+    // terminal would allocate ~10 MB on every poll tick just to slice it back to 200 KB.
+    const parts = recs.map(r => {
+        const o = r.output || '';
+        return o.length > MAX_OUTPUT_TAIL ? o.slice(-MAX_OUTPUT_TAIL) : o;
+    });
+    let text = parts.join('\n');
     // Tail-cap the joined text: up to 20×64KB (~1.28MB) is re-allocated on every
     // poll tick per watcher (5s × up to 8 watchers/session). Downstream logic
     // (regex checks + digest builder) only needs recent output, so keep just the
