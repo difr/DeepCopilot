@@ -2708,8 +2708,20 @@
   }
 
   /* ─── History recall state ─── */
-  var histStack = [];   /* list of past user prompts in chronological order */
-  var histIdx = -1;     /* current cursor in history when navigating */
+  var histIdx = -1;     /* cursor into the user bubbles; out of range means "editing a draft" */
+  var histDraft = "";   /* text that was in the input before the history walk began */
+  var histAlt = false;  /* an Alt walk is in progress (typing turns the text back into a draft) */
+  /* The prompt history is read from the user bubbles currently in the feed — no second copy to
+     keep in sync with compaction, edits or session switches. */
+  function histPrompts(){
+    var out = [];
+    var nodes = msgs.querySelectorAll(".msgU .msgU-body");
+    for (var i = 0; i < nodes.length; i++){
+      var t = String(nodes[i].textContent || "").trim();
+      if (t && out[out.length - 1] !== t) out.push(t);
+    }
+    return out;
+  }
 
   var DC_VERBS = [
     'Reasoning…','Synthesizing…','Cogitating…','Deliberating…','Computing…',
@@ -2837,9 +2849,8 @@
     // send when there is neither text nor any pending ref to forward.
     if (!t && !(_pendingRefs && _pendingRefs.length)) return;
     /* Push to history (dedupe consecutive duplicates); skip when text is empty. */
-    if (t && (histStack.length === 0 || histStack[histStack.length - 1] !== t)) histStack.push(t);
-    if (histStack.length > 50) histStack.shift();
-    histIdx = histStack.length;
+    histIdx = -1;
+    histAlt = false;
     hidePop();
     /* User bubble is now echoed by the provider via 'userEcho' so that the
        message survives session switches (replayed from the run's event log). */
@@ -2931,9 +2942,53 @@
       autosize();
     }
   }
-  inp.addEventListener("input", function(){ autosize(); detectTrigger(); commitHashRefArgs(); });
+  inp.addEventListener("input", function(){
+    /* Typing during an Alt walk turns the edited text into a draft. The plain ring keeps its
+       cursor across clearing — that is how clear-then-Up walks back through the stack. */
+    if (histAlt){
+      histAlt = false;
+      histIdx = -1;
+    }
+    autosize(); detectTrigger(); commitHashRefArgs();
+  });
   inp.addEventListener("blur", function(){ setTimeout(hidePop, 150); });
   inp.addEventListener("keydown", function(e){
+    /* ── History recall: Alt+ArrowUp / Alt+ArrowDown walk the whole prompt history from any
+          caret position and even with the popover open (the walk closes it); a step past the
+          newest entry restores the draft. Alt, not Ctrl: Ctrl+Shift+arrows extend the selection
+          in a textarea. ── */
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")){
+      var alist = histPrompts();
+      if (alist.length === 0) return;
+      if (histIdx < 0 || histIdx > alist.length) histIdx = alist.length;
+      /* A walk already in progress — an Alt one, or a plain recall the user has not edited. */
+      var hbrowsing = histIdx < alist.length && (histAlt || inp.value === alist[histIdx]);
+      /* Down in a draft has nowhere to go. Without this the stale draft from the previous walk
+         would overwrite whatever the user has typed since. */
+      if (e.key === "ArrowDown" && !hbrowsing) return;
+      e.preventDefault();
+      hidePop();
+      if (!hbrowsing){
+        histDraft = inp.value;
+        histIdx = alist.length - 1;
+        histAlt = true;
+      } else if (e.key === "ArrowUp"){
+        histAlt = true;
+        if (histIdx > 0) histIdx--;
+      } else {
+        histIdx++;
+      }
+      if (histIdx >= alist.length){
+        histIdx = alist.length;
+        histAlt = false;
+        inp.value = histDraft;
+      } else {
+        inp.value = alist[histIdx];
+      }
+      autosize();
+      setTimeout(function(){ inp.setSelectionRange(inp.value.length, inp.value.length); }, 0);
+      return;
+    }
     /* ── #7 Phase 5: popover navigation ── */
     if (popVisible){
       if (e.key === "ArrowDown"){ e.preventDefault(); movePop(1); return; }
@@ -2943,16 +2998,20 @@
       }
       if (e.key === "Escape"){ e.preventDefault(); hidePop(); return; }
     }
-    /* ── History recall when input is empty ── */
+    /* ── Plain arrows recall history only when the input is empty ── */
     if (!popVisible && (e.key === "ArrowUp" || e.key === "ArrowDown") && inp.value === ""){
-      if (histStack.length === 0) return;
+      var plist = histPrompts();
+      if (plist.length === 0) return;
       e.preventDefault();
+      histAlt = false;
+      histDraft = "";
+      if (histIdx < 0 || histIdx > plist.length) histIdx = plist.length;
       if (e.key === "ArrowUp"){
-        histIdx = histIdx <= 0 ? histStack.length - 1 : histIdx - 1;
+        histIdx = histIdx <= 0 ? plist.length - 1 : histIdx - 1;
       } else {
-        histIdx = histIdx >= histStack.length - 1 ? 0 : histIdx + 1;
+        histIdx = histIdx >= plist.length - 1 ? 0 : histIdx + 1;
       }
-      inp.value = histStack[histIdx];
+      inp.value = plist[histIdx];
       autosize();
       // Move cursor to end on next tick
       setTimeout(function(){ inp.setSelectionRange(inp.value.length, inp.value.length); }, 0);
@@ -3855,6 +3914,10 @@
         }
       }
       _replaying = _prevReplaying;
+      /* The prompt history is the feed itself; a freshly loaded session only resets the cursor. */
+      histIdx = -1;
+      histDraft = "";
+      histAlt = false;
       /* Restore timer if this session was mid-run when we switched away.
          Call setBusy(true) first so it creates the spinner and starts the
          interval; then override _busyStartTs with the real start time so
