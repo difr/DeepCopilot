@@ -327,7 +327,6 @@
   // plain object — eliminates the prototype-pollution / remote-property-
   // injection sink that CodeQL flags on `toolMap[id] = ...`.
   var toolMap = new Map();
-  var _readTermCardMap = new Map(); // terminal name → card record, for read_terminal deduplication
   var _userMsgCount = 0; // tracks index of each .msgU for editUserMessage
   var _editPendingIdx = -1; // index of msgU being edited, set before postMessage
   var sess = { tokens:0, completion:0, cost:0, cacheHit:0, promptTotal:0, turns:0 };
@@ -1541,12 +1540,12 @@
     function chip(s) {
       return '<span class="tl-chip">' + escHtml(String(s || "")) + '</span>';
     }
-    var reads = [], writes = [], searches = [], shells = [], agents = [], others = [];
+    var reads = [], writes = [], searches = [], terms = [], shells = [], agents = [], others = [];
     nodes.forEach(function(el) {
       /* Determine kind from the .k-* class on the inner .tl or card root */
       var tlEl = el.classList.contains("tl-wrap") ? el.querySelector(".tl") : el;
       var kind = "other";
-      ["read", "write", "search", "shell", "plan", "agent"].forEach(function(k) {
+      ["read", "write", "search", "term", "shell", "plan", "agent"].forEach(function(k) {
         if (tlEl && tlEl.classList.contains("k-" + k)) kind = k;
       });
       /* Primary <code> in .tl-prose holds the key target value */
@@ -1561,10 +1560,12 @@
         writes.push(filename || rawTarget);
       } else if (kind === "search") {
         searches.push(rawTarget);
+      } else if (kind === "term") {
+        /* read_terminal rows carry the terminal name as the target — there is no program. */
+        terms.push(rawTarget);
       } else if (kind === "shell" && el.classList.contains("tl-wrap")) {
         /* The program is what a reader recognises here — the verb already says what the row is,
-           so the chip must not repeat it: "Ran <npm>", not "Ran <Ran>". A card (read_terminal)
-           has no program of its own; it falls through to the verb bucket below. */
+           so the chip must not repeat it: "Ran <npm>", not "Ran <Ran>". */
         var prog = String(rawTarget || "").split(/\s+/)[0].split(/[\/\\]/).pop();
         shells.push({ prog: prog, verb: getToolVerb(el) });
       } else if (kind === "agent") {
@@ -1601,6 +1602,18 @@
       } else {
         var pat = searches[0];
         parts.push(pat && pat.length <= 40 ? "Searched " + chip(pat) : "Searched");
+      }
+    }
+
+    if (terms.length > 0) {
+      var tuniq = [];
+      terms.forEach(function(v) { if (v && tuniq.indexOf(v) < 0) tuniq.push(v); });
+      if (tuniq.length === 1) {
+        parts.push("Read " + chip(tuniq[0]) + (terms.length > 1 ? " \xd7" + terms.length : ""));
+      } else if (tuniq.length > 1) {
+        parts.push("Read " + tuniq.map(chip).join(" ") + (terms.length > tuniq.length ? " \xd7" + terms.length : ""));
+      } else {
+        parts.push("Read \xd7" + terms.length);
       }
     }
 
@@ -1772,7 +1785,7 @@
     fetch_top:        { verb:"Fetched top",        icon:"codicon-cloud-download",kind:"read"   },
     run_shell:        { verb:"Ran",                icon:"codicon-terminal",      kind:"shell"  },
     run_shell_bg:     { verb:"Started",            icon:"codicon-terminal",      kind:"shell"  },
-    read_terminal:    { verb:"Read",               icon:"codicon-terminal",      kind:"shell"  },
+    read_terminal:    { verb:"Read",               icon:"codicon-terminal",      kind:"term"   },
     update_plan:      { verb:"Updated plan",       icon:"codicon-checklist",     kind:"plan"   },
     save_plan:        { verb:"Saved plan",         icon:"codicon-save",          kind:"plan"   },
     spawn_agent:      { verb:"Spawned",            icon:"codicon-robot",         kind:"agent"  },
@@ -1863,8 +1876,8 @@
     }
     if (name === "read_terminal"){
       var tn = o.terminal ? String(o.terminal) : "active terminal";
-      var ln = o.lastN ? ", last " + o.lastN : "";
-      return tn + ln;
+      /* What the detail header names: the cursor when following, the tail length when polling. */
+      return tn + (o.since ? ", since " + o.since : (o.lastN ? ", last " + o.lastN : ""));
     }
     if (name === "update_plan"){
       var p = (o.plan && o.plan.length) ? o.plan : [];
@@ -1903,8 +1916,10 @@
     }
     if (name === "read_terminal"){
       var tn = o.terminal ? String(o.terminal) : "active terminal";
-      var ln = o.lastN ? ", last " + o.lastN : "";
-      return verb + " " + code(tn + ln);
+      /* Terminal name is the chip; the request detail sits beside it:
+         "Read Deep Copilot, since 9:59007" / "Read Deep Copilot, last 1". */
+      var det = o.since ? ", since " + o.since : (o.lastN ? ", last " + o.lastN : "");
+      return verb + " " + code(tn) + escHtml(det);
     }
     if (name === "update_plan"){
       var steps = (o.plan && o.plan.length) ? o.plan : [];
@@ -2898,7 +2913,7 @@
     renderTurn(null);
     renderSessionTip();
     renderPlan([]);
-    curBubble = null; cur = null; curText = ""; curThk = null; toolMap = new Map(); _readTermCardMap = new Map(); _userMsgCount = 0; _editPendingIdx = -1;
+    curBubble = null; cur = null; curText = ""; curThk = null; toolMap = new Map(); _userMsgCount = 0; _editPendingIdx = -1;
   }
   // Detect "#<ref>:<arg>" tokens that have been explicitly committed by the
   // user. We commit when:
@@ -3373,65 +3388,27 @@
       }
       ascroll();
     } else if (m.type === "toolStart"){
-      /* read_terminal is a prose row like run_shell, and polling the same terminal reuses that
-         row instead of flooding the feed. */
-      if (m.name === 'read_terminal') {
-        var _rtA = parseArgs(m.args);
-        var _rtKey = String(_rtA.terminal || '_active_');
-        var _prev = _readTermCardMap.get(_rtKey);
-        /* Reuse only inside the reply being streamed right now. The map outlives a turn while
-           the bubble does not, so an unscoped match would update a row sitting in an older,
-           already-finished reply and leave the new one with no read row at all. */
-        var _rtBubble = ensureBubble();
-        if (_prev && _prev.root && _prev.root.parentNode
-            && _prev.root.closest && _prev.root.closest('.msgA') === _rtBubble) {
-          /* Reset the row to running state in place. The detail pane keeps its command line —
-             only the previous output is dropped. */
-          _prev.root.classList.remove('ok', 'err');
-          _prev.root.classList.add('run');
-          if (_prev.status) _prev.status.textContent = '\u2026';
-          if (_prev.body) {
-            var _rtOld = _prev.body.querySelectorAll('.final-out');
-            for (var _rtI = 0; _rtI < _rtOld.length; _rtI++) _rtOld[_rtI].remove();
-          }
-          var _rtProse = _prev.root.querySelector('.tl-prose');
-          if (_rtProse) _rtProse.innerHTML = toolProseHtml(m.name, _rtA);
-          _prev._startedAt = Date.now();
-          _prev._userToggled = false;
-          _prev.args = m.args;
-          /* Break current text segment — same effect as addToolLine */
-          if (cur && cur.classList && cur.classList.contains("seg")) cur.setAttribute("data-raw", curText || "");
-          cur = null; curText = "";
-          toolMap.set(m.id, _prev);
-          ascroll();
-        } else {
-          addToolLine(m.id, m.name, m.args);
-          var _rtRec = toolMap.get(m.id);
-          if (_rtRec) { _rtRec._rtKey = _rtKey; _readTermCardMap.set(_rtKey, _rtRec); }
-        }
+      /* Issue #162 Phase 0: reuse the existing placeholder created by an
+         early toolArgsDelta (when the LLM streams `content` before `path`).
+         Without this, toolStart would insert a SECOND .tl-wrap and overwrite
+         toolMap[id] — orphaning the first row's _streamPre (stuck "streaming…"
+         forever) and producing a fileless "Edited" ghost line. */
+      var _existLine = toolMap.get(m.id);
+      if (_existLine && _existLine.isLine && _existLine.root) {
+        _existLine.name = m.name;
+        _existLine.args = m.args;
+        var _args162 = parseArgs(m.args);
+        var _meta162 = toolMeta(m.name);
+        var _cls162 = (_existLine.root.className || "").split(/\s+/)
+          .filter(function(c){ return c && !/^k-/.test(c); });
+        _cls162.push("k-" + _meta162.kind);
+        _existLine.root.className = _cls162.join(" ");
+        var _ico162 = _existLine.root.querySelector(".ico");
+        if (_ico162) _ico162.className = "ico codicon " + _meta162.icon;
+        var _prose162 = _existLine.root.querySelector(".tl-prose");
+        if (_prose162) _prose162.innerHTML = toolProseHtml(m.name, _args162);
       } else {
-        /* Issue #162 Phase 0: reuse the existing placeholder created by an
-           early toolArgsDelta (when the LLM streams `content` before `path`).
-           Without this, toolStart would insert a SECOND .tl-wrap and overwrite
-           toolMap[id] — orphaning the first row's _streamPre (stuck "streaming…"
-           forever) and producing a fileless "Edited" ghost line. */
-        var _existLine = toolMap.get(m.id);
-        if (_existLine && _existLine.isLine && _existLine.root) {
-          _existLine.name = m.name;
-          _existLine.args = m.args;
-          var _args162 = parseArgs(m.args);
-          var _meta162 = toolMeta(m.name);
-          var _cls162 = (_existLine.root.className || "").split(/\s+/)
-            .filter(function(c){ return c && !/^k-/.test(c); });
-          _cls162.push("k-" + _meta162.kind);
-          _existLine.root.className = _cls162.join(" ");
-          var _ico162 = _existLine.root.querySelector(".ico");
-          if (_ico162) _ico162.className = "ico codicon " + _meta162.icon;
-          var _prose162 = _existLine.root.querySelector(".tl-prose");
-          if (_prose162) _prose162.innerHTML = toolProseHtml(m.name, _args162);
-        } else {
-          addToolLine(m.id, m.name, m.args);
-        }
+        addToolLine(m.id, m.name, m.args);
       }
     } else if (m.type === "autoApproval"){
       ensureBubble();
@@ -3606,7 +3583,6 @@
             if (!tc._userToggled){
               tc.root.classList.remove("open"); tc.body.style.display = "none";
             }
-            if (tc._rtKey) _readTermCardMap.set(tc._rtKey, tc);
           } else {
             var plainPre = document.createElement("pre");
             plainPre.className = "final-out";
@@ -3649,8 +3625,6 @@
             /* Always collapse on completion (success or failure). */
             tc.root.classList.remove("open");
           }
-          /* Refresh dedup map so the next poll can find this card */
-          if (tc._rtKey) _readTermCardMap.set(tc._rtKey, tc);
         } else if (tc.name === "web_search" || m.name === "web_search") {
           /* web_search: same rule as shell — always collapse on completion (success or failure). */
           tc.body.textContent = out;
