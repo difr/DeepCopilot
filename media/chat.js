@@ -180,6 +180,8 @@
      feel slow, not the model. */
   var fastThinkingBtn = document.getElementById("fastThinkingBtn");
   var _fastThinking   = false;
+  var notifyBtn      = document.getElementById("notifyBtn");
+  var _notifyTurnEnd = true;
   // Reasoning text that is not in the DOM yet. Its emptiness is the whole state:
   // a non-empty buffer IS text waiting to be flushed (see thinkingDelta and the
   // chip's expand handler), so no separate flag is needed.
@@ -193,6 +195,18 @@
       head.style.display = "inline-block";
       var chev = head.querySelector(".th-chev");
       if (chev) chev.textContent = "\u25b8";
+    }
+  }
+
+  function setNotifyUI(on){
+    _notifyTurnEnd = !!on;
+    if (notifyBtn){
+      notifyBtn.classList.toggle("active", _notifyTurnEnd);
+      var nic = notifyBtn.querySelector("i.codicon");
+      if (nic) nic.className = "codicon " + (_notifyTurnEnd ? "codicon-bell" : "codicon-bell-slash");
+      notifyBtn.title = _notifyTurnEnd
+        ? "Desktop notifications: on — toasts when the window is minimised, a sound whenever a turn ends unfocused"
+        : "Desktop notifications: off";
     }
   }
 
@@ -3076,6 +3090,74 @@
     setFastThinkingUI(!_fastThinking);
     vscode.postMessage({type:"setFastThinking", value: _fastThinking});
   });
+  notifyBtn && notifyBtn.addEventListener("click", function(e){
+    e.stopPropagation();
+    setNotifyUI(!_notifyTurnEnd);
+    vscode.postMessage({type:"setNotifyOnTurnEnd", value: _notifyTurnEnd});
+  });
+  /* Short notification sounds live in media/sounds and are played here, by the chat webview
+     (Chromium inside VS Code — no child process). Chromium refuses audible play() until the
+     page gets a user gesture (SOUND_AUTOPLAY logged NotAllowedError without one), so the first
+     click/keypress primes the three Audio objects; if the browser ever refuses a later play()
+     the flag flips back and the next gesture primes them again. */
+  var _snd = {};
+  var _needPrime = true;
+  function _soundUrl(kind){
+    var attr = kind === "warn" ? "data-snd-warn" : kind === "failed" ? "data-snd-failed" : "data-snd-done";
+    try { return document.body.getAttribute(attr) || ""; } catch(e){ return ""; }
+  }
+  function _getAudio(kind){
+    if (!_snd[kind]) {
+      var u = _soundUrl(kind);
+      if (!u) return null;
+      try { _snd[kind] = new Audio(u); _snd[kind].preload = "auto"; } catch(e){ return null; }
+    }
+    return _snd[kind];
+  }
+  function _soundFailed(kind, err){
+    var name = String(err && err.name || err || "");
+    if (name === "NotAllowedError" || name === "SecurityError") _needPrime = true;
+    try { vscode.postMessage({type:"soundFailed", kind: kind, error: name}); } catch(e){}
+  }
+  function playSound(kind){
+    var k = kind === "warn" ? "warn" : kind === "failed" ? "failed" : "done";
+    var a = _getAudio(k);
+    if (!a) return false;
+    try {
+      a.currentTime = 0;
+      var p = a.play();
+      if (p && p.catch) p.catch(function(err){ _soundFailed(k, err); });
+    } catch(err){ _soundFailed(k, err); return false; }
+    return true;
+  }
+  function _primeSounds(){
+    ["done", "warn", "failed"].forEach(function(k){
+      var a = _getAudio(k);
+      if (!a) return;
+      var v = a.volume;
+      try {
+        a.volume = 0;
+        var restore = function(){ try { a.pause(); a.currentTime = 0; } catch(e){} try { a.volume = v; } catch(e){} };
+        var p = a.play();
+        if (p && p.then) p.then(restore).catch(function(){ try { a.volume = v; } catch(e){} });
+        else restore();
+      } catch(e){ try { a.volume = v; } catch(e){} }
+    });
+  }
+  function onSoundGesture(){
+    if (!_needPrime) return;
+    _needPrime = false;
+    _primeSounds();
+  }
+  document.addEventListener("pointerdown", onSoundGesture, true);
+  document.addEventListener("keydown", onSoundGesture, true);
+  /* document.hidden is true when the VS Code window is minimised and stays false when focus
+     merely moved to another window: the extension picks a toast or only a sound from this. */
+  function reportViewVisibility(){
+    try { vscode.postMessage({type:"viewVisibility", hidden: !!document.hidden, state: String(document.visibilityState || "")}); } catch(e){}
+  }
+  document.addEventListener("visibilitychange", reportViewVisibility);
+  reportViewVisibility();
   modeBtn && modeBtn.addEventListener("click", function(e){
     e.stopPropagation();
     _modeOpen ? closeModeDrop() : openModeDrop();
@@ -3250,6 +3332,8 @@
     var m = e.data;
     if (m.type === "pricingMode"){
       setPricingMode(m.mode);
+    } else if (m.type === "playSound"){
+      playSound(m.kind);
     } else if (m.type === "settingsLoaded"){
       _stgDsKeySet = !!m.dsKeySet;
       _stgOrigBaseUrl = m.baseUrl || '';
@@ -3776,6 +3860,7 @@
       }
       if (m.approvalMode){ setModeUI(m.approvalMode); }
       if (typeof m.fastThinking === "boolean"){ setFastThinkingUI(m.fastThinking); }
+      if (typeof m.notifyOnTurnEnd === "boolean"){ setNotifyUI(m.notifyOnTurnEnd); }
     } else if (m.type === "balanceUpdate"){
       updateBalance(m);
     } else if (m.type === "status"){

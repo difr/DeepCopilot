@@ -479,6 +479,27 @@ The hook's stdout/stderr is appended to the tool result so the model can react �
 | Hangs mid-task | Click ⏹ Stop or press `Esc`; check Debug Log |
 | Status bar "Deep Copilot" missing | Right-click the status bar → enable "Deep Copilot" |
 
+### Toast click → focus VS Code (optional, one-time)
+
+Clicking a Deep Copilot toast can bring the VS Code window back to the front: the toast opens
+`vscode://file/<workspace folder>` and VS Code itself focuses the window that already shows that
+folder. The click is controlled by the `deepseekAgent.toastClickFocus` setting (boolean, default
+on — turn it off in Settings to make clicks just dismiss the toast). An installed VS Code
+registers the `vscode://` protocol; a **portable** VS Code does not, so register it by hand once
+(the extension never touches the registry — corporate security software blocks a JS process doing
+that). Run this in PowerShell, adjusting `$code` to your Code.exe:
+
+```powershell
+$code = 'C:\Programs\VSCode\Code.exe'
+$cmd = "$code --open-url %1"
+reg add "HKCU\Software\Classes\vscode" /ve /d "URL:vscode" /f
+reg add "HKCU\Software\Classes\vscode" /v "URL Protocol" /f
+reg add "HKCU\Software\Classes\vscode\shell\open\command" /ve /d $cmd /f
+```
+
+If the path to Code.exe contains a space, wrap it in quotes inside `$cmd` (`"$code" --open-url %1`).
+To undo: `reg delete "HKCU\Software\Classes\vscode" /f`.
+
 ---
 
 ## 📜 Changelog

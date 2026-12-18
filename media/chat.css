@@ -354,6 +354,9 @@ body.drawer-open #session-backdrop{display:none!important}
 #composer-bar #fastThinkingBtn{opacity:.65}
 #composer-bar #fastThinkingBtn:hover{background:var(--vscode-toolbar-hoverBackground);opacity:.85}
 #composer-bar #fastThinkingBtn.active{background:var(--vscode-radio-activeBackground);opacity:1}
+#composer-bar #notifyBtn{opacity:.65}
+#composer-bar #notifyBtn:hover{background:var(--vscode-toolbar-hoverBackground);opacity:.85}
+#composer-bar #notifyBtn.active{background:var(--vscode-radio-activeBackground);opacity:1}
 /* ── Mode Picker (custom dropdown) ── */
 .mode-picker{position:relative;display:inline-flex;align-items:center}
 .mode-trigger{font-size:11px;padding:2px 7px;height:24px;display:inline-flex;align-items:center;gap:3px;white-space:nowrap;border-radius:6px;border:1px solid transparent}

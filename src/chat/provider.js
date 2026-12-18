@@ -14,6 +14,7 @@
 const vscode = require('vscode');
 const path   = require('path');
 const fs     = require('fs');
+const { setViewHidden } = require('./ui-state');
 
 const { Logger }           = require('../logger');
 const { wsRoot, resolvePath, findContainingFolder } = require('../utils/paths');
@@ -102,6 +103,14 @@ class ChatViewProvider {
         this._exec = new ToolExecutor(context, {
             postToRun: (run, msg) => this._runPost(run, msg),
             post:      (msg)      => this._post(msg),
+            /* Confirmation toasts name the session and its turn number; the executor has no
+               store of its own, so the provider hands it a tiny id → info lookup. */
+            sessionInfo: (sid) => {
+                try {
+                    const s = (this._store.all() || []).find(x => x.id === sid);
+                    return s ? { title: s.title || '', turns: (s.totals && s.totals.turns) || 0 } : null;
+                } catch { return null; }
+            },
         });
 
         this._balanceLastAt = 0; // timestamp of last successful balance fetch
@@ -298,7 +307,12 @@ class ChatViewProvider {
         };
         panel.webview.html = buildWebviewHtml(panel.webview, this._context.extensionUri, this._buildInfo());
         panel.webview.onDidReceiveMessage(msg => this._onMessage(msg));
-        panel.onDidDispose(() => { if (this._panel === panel) this._panel = null; });
+        panel.onDidDispose(() => {
+            if (this._panel === panel) this._panel = null;
+            /* The hidden flag came from that webview; forget it so an unfocused window later
+               does not act on a stale "minimised" state after the panel was closed. */
+            setViewHidden(false);
+        });
     }
 
     /* Version comes from package.json, the build time from the shared helper — one source for
@@ -339,6 +353,7 @@ class ChatViewProvider {
                     interactionMode: str(cfg.get('interactionMode')) || 'agent',
                     approvalMode: str(cfg.get('approvalMode')) || 'manual',
                     fastThinking: !!cfg.get('fastThinking'),
+                    notifyOnTurnEnd: cfg.get('notifyOnTurnEnd') !== false,
                 });
                 // Hourly vendors (DeepSeek) price by the clock, so the footer
                 // needs an initial mode; the webview refreshes it on a timer.
@@ -461,6 +476,13 @@ class ChatViewProvider {
                 const cfg = vscode.workspace.getConfiguration('deepseekAgent');
                 cfg.update('fastThinking', !!msg.value, vscode.ConfigurationTarget.Global)
                     .then(() => this._post({ type: 'modelInfo', fastThinking: !!msg.value }));
+                break;
+            }
+            case 'setNotifyOnTurnEnd': {
+                const cfg = vscode.workspace.getConfiguration('deepseekAgent');
+                cfg.update('notifyOnTurnEnd', !!msg.value, vscode.ConfigurationTarget.Global)
+                    .then(() => this._post({ type: 'modelInfo', notifyOnTurnEnd: !!msg.value }))
+                    .catch(() => {});
                 break;
             }
             case 'setModel': {
@@ -699,6 +721,29 @@ class ChatViewProvider {
             case 'editUserSubmit':  await this._handleEditUserSubmit(msg); break;
             case 'feedback':
                 vscode.window.setStatusBarMessage((msg.value === 'up' ? '👍 Recorded' : '👎 Recorded'), 1500);
+                break;
+            /* The webview's document.hidden: true when the VS Code window is minimised (or the
+               view is hidden), false when it is visible but unfocused. Notifications pick a
+               toast for the first case and only a sound for the second. */
+            case 'viewVisibility':
+                setViewHidden(msg.hidden === true);
+                try {
+                    Logger.info('VIEW_VISIBILITY', {
+                        hidden: msg.hidden === true,
+                        state: msg.state === undefined ? '' : String(msg.state),
+                        focused: !!(vscode.window.state && vscode.window.state.focused),
+                    });
+                } catch {}
+                break;
+            /* Every play() the webview's browser refused (should stay empty — the first click or
+               keypress primes the Audio objects; a refusal flips the webview back to re-prime). */
+            case 'soundFailed':
+                try {
+                    Logger.info('SOUND_FAILED', {
+                        kind: String(msg.kind || ''),
+                        error: String(msg.error || '').slice(0, 120),
+                    });
+                } catch {}
                 break;
             /* The card in the chat answers a confirmation the executor is waiting on. */
             case 'approvalAnswer':

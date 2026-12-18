@@ -17,6 +17,7 @@ const { sumUsage } = require('./usage-sum');
 const { str } = require('../utils/settings');
 const { mcpManager }       = require('../mcp');
 const { t, tf }            = require('../utils/strings');
+const { isViewHidden }     = require('./ui-state');
 const {
     estimateMessagesTokens, autoCompactIfNeeded, nuclearCompact, ToolArgsStreamer,
 } = require('./compact');
@@ -359,6 +360,8 @@ class AgentLoop {
         // out-parameter.
         const turn = { usage: null, cost: 0 };
         let messagesSnapshot = null; // snapshot of run.messages before each API call; restored on protocol error
+        let yielded = false;         // the model suspended the turn on a watcher — an auto-resume follows
+        let turnFailed = false;      // the inner try caught a non-abort error
 
         // Seed values are read at the top of the turn, together with the policy — see the
         // comment there for why they cannot be re-derived here.
@@ -694,6 +697,7 @@ class AgentLoop {
                 // ── yield_turn: model explicitly suspended this turn ──────────
                 if (run._yieldRequested) {
                     if (this._handleYield(run, turnCtx, { iter, assistantText }) === 'continue') continue;
+                    yielded = true;
                     break;
                 }
             } // end while
@@ -712,6 +716,7 @@ class AgentLoop {
             Logger.info('LOOP_ERROR', { sid, message: e.message, stack: (e.stack || '').slice(0, 1500) });
             if (e.message !== 'aborted') {
                 const fe = friendlyError(e);
+                turnFailed = true;
                 this._postToRun(run, { type: 'error', title: fe.title, text: fe.tip, code: fe.code, retryable: fe.retryable, raw: fe.raw });
             }
         }
@@ -727,6 +732,14 @@ class AgentLoop {
 
         // Persist turn
         const r = run.reply;
+        /* The turn number notifications show: how many turns the session had before this one.
+           Captured before append(), because append() bumps totals.turns only when the saved turn
+           carries usage — and a turn without usage (or not saved at all) still has its number. */
+        let turnsBefore = 0;
+        try {
+            const se0 = (this._store.all() || []).find(x => x.id === sid);
+            turnsBefore = (se0 && se0.totals && se0.totals.turns) || 0;
+        } catch {}
         if (!run.discarded && (r.user || r.asst)) {
             // Persist the whole turn, not only its last iteration: a turn with
             // tool calls makes one API call per iteration and each reports its
@@ -746,6 +759,39 @@ class AgentLoop {
                 },
             ).catch(() => {});
         }
+
+        // The turn landed while the VS Code window is not in focus. The chat webview always plays
+        // the short outcome sound (done rising, failed falling); a minimised (hidden) window
+        // additionally raises a desktop toast — two distinct sounds, so the outcome is
+        // recognisable while the generic toast sound says "look here". A visible but unfocused
+        // window gets the sound only: a toast over something the user can see is noise. An abort
+        // (Stop), a watcher suspension (auto-resume follows) and a discarded run stay quiet; a
+        // failed turn says "failed" in the body and plays its own falling sound.
+        try {
+            const ncfg = vscode.workspace.getConfiguration('deepseekAgent');
+            const unfocused = vscode.window.state && vscode.window.state.focused === false;
+            if (!wasAborted && !yielded && !run.discarded && ncfg.get('notifyOnTurnEnd') !== false && unfocused) {
+                try { Logger.info('TURN_NOTIFY', { hidden: isViewHidden(), turnFailed }); } catch {}
+                this._post({ type: 'playSound', kind: turnFailed ? 'failed' : 'done' });
+                if (isViewHidden()) {
+                    const { notifyOs, clickTarget } = require('./notify-os');
+                    const wf = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+                    /* The toast names the session and the turn number — not the prompt itself. */
+                    let sessTitle = t('sessionUntitled');
+                    try {
+                        const se = (this._store.all() || []).find(x => x.id === sid);
+                        if (se && se.title) sessTitle = se.title;
+                    } catch { /* fall back to Untitled */ }
+                    const turnNo = turnsBefore + 1;
+                    notifyOs({
+                        title: 'Deep Copilot — turn-end notification',
+                        body: `${sessTitle} — turn #${turnNo} ${turnFailed ? 'failed' : 'done'}`.slice(0, 160),
+                        activate: ncfg.get('toastClickFocus') !== false
+                            ? clickTarget(vscode.env && vscode.env.uriScheme, wf && wf.uri ? wf.uri.fsPath : '') : '',
+                    });
+                }
+            }
+        } catch { /* a notification must never fail a turn */ }
 
         // Issue #142 P3-3: send final context usage so the webview footer ring
         // stays accurate between turns (run is deleted below).

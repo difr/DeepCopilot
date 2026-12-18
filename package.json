@@ -185,6 +185,16 @@
           "default": false,
           "description": "Fold reasoning (Thinking) sections while a turn runs: they appear collapsed, and their text is not rendered token by token, so a long think-aloud does not slow the panel down. Click a section to expand it."
         },
+        "deepseekAgent.notifyOnTurnEnd": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Windows notifications while the VS Code window is not focused: a short sound when a turn ends (a visible window gets the sound only), and a toast when the window is minimised (a turn finished or a confirmation is waiting)."
+        },
+        "deepseekAgent.toastClickFocus": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clicking a desktop toast brings the VS Code window to the front (opens the workspace through the vscode:// protocol — a portable VS Code needs that protocol registered once, see README)."
+        },
         "deepseekAgent.autoApproveTools": {
           "type": "array",
           "items": {

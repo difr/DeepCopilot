@@ -19,6 +19,9 @@ function buildWebviewHtml(webview, extensionUri, build) {
     const katexCssUri = assetUri('media', 'katex.min.css');
     const katexJsUri  = assetUri('media', 'katex.min.js');
     const dompurifyUri = assetUri('media', 'purify.min.js');
+    const sndDoneUri   = assetUri('media/sounds', 'notify-done.wav');
+    const sndWarnUri   = assetUri('media/sounds', 'notify-warn.wav');
+    const sndFailedUri = assetUri('media/sounds', 'notify-failed.wav');
     const locale  = 'en';
     const buildLabel = build && build.version
         ? 'v' + build.version + (build.when ? ' · build ' + build.when + ' UTC' : '')
@@ -41,6 +44,7 @@ function buildWebviewHtml(webview, extensionUri, build) {
         approvalMode:    t('wvApprovalMode'),
         interactionMode: t('wvInteractionMode'),
         fastThinking:    t('wvFastThinking'),
+        notifyTurnEnd:   t('wvNotifyTurnEnd'),
         balanceRefresh:  t('wvBalanceRefresh'),
         balanceInit:     t('wvBalanceInit'),
         peakHours:       t('wvPeakHours'),
@@ -62,6 +66,7 @@ function buildWebviewHtml(webview, extensionUri, build) {
         `style-src ${webview.cspSource} 'unsafe-inline'`,
         `script-src 'nonce-${nonce}'`,
         `font-src ${webview.cspSource} data:`,
+        `media-src ${webview.cspSource}`,
     ].join('; ');
     return `<!DOCTYPE html>
 <html lang="${locale}" data-locale="${locale}"><head>
@@ -72,7 +77,7 @@ function buildWebviewHtml(webview, extensionUri, build) {
 <link rel="stylesheet" href="${codiconUri}">
 <link rel="stylesheet" href="${katexCssUri}">
 <link rel="stylesheet" href="${cssUri}">
-</head><body>
+</head><body data-snd-done="${sndDoneUri}" data-snd-warn="${sndWarnUri}" data-snd-failed="${sndFailedUri}">
 <div id="prog" class="prog"></div>
 <!-- #cbt kept hidden: chat.js references it for /clear command & Ctrl+K shortcut -->
 <button id="cbt" style="display:none" aria-hidden="true"></button>
@@ -146,6 +151,7 @@ function buildWebviewHtml(webview, extensionUri, build) {
           <div id="modeDrop" class="mode-drop" style="display:none"></div>
         </div>
         <button id="fastThinkingBtn" class="cbtn" type="button" title="${ui.fastThinking}">⏩</button>
+        <button id="notifyBtn" class="cbtn" type="button" title="${ui.notifyTurnEnd}"><i class="codicon codicon-bell"></i></button>
       </div>
       <button id="sbtn" title="${ui.send}">↑</button>
     </div>

@@ -17,6 +17,7 @@ const { Logger }       = require('../logger');
 const { t, tf }        = require('../utils/strings');
 const { wsRoot, resolvePath } = require('../utils/paths');
 const { str, arr } = require('../utils/settings');
+const { isViewHidden } = require('./ui-state');
 const { runHooks }     = require('../hooks');
 const { mcpManager }   = require('../mcp');
 const { lineDiffStats } = require('./diff-utils');
@@ -53,10 +54,13 @@ class ToolExecutor {
      *   post      : (msg)      => void,
      * }} opts
      */
-    constructor(context, { postToRun, post }) {
+    constructor(context, { postToRun, post, sessionInfo }) {
         this._context   = context;
         this._postToRun = postToRun || (() => {});
         this._post      = post      || (() => {});
+        /* Who is asking, for the confirmation toast: an id → { title, turns } lookup provided by
+           the provider (the executor itself has no session store). */
+        this._sessionInfo = sessionInfo || (() => null);
 
         /* Confirmations live in the chat instead of a modal: a destructive command can be long
            enough that the modal truncated it. The executor posts a card and parks the turn on a
@@ -281,15 +285,24 @@ class ToolExecutor {
 
     /* Resolves with the raw answer: false when declined or aborted, 'once' for a single run,
        'session' when the user asked not to be asked again, 'timeout' when nobody answered. */
-    async requestApproval(description, abortSignal) {
-        return this._approve({ title: t('approvalRequest').trim(), detail: description, abortSignal });
+    async requestApproval(description, abortSignal, sid = null) {
+        return this._approve({ title: t('approvalRequest').trim(), detail: description, abortSignal, sid });
     }
 
     /* Posts a card and resolves with the answer: false when declined or aborted, 'once' for a
        single run, 'session' when the user asked not to be asked again for this command, and
        'timeout' when the card expired unanswered. With `scoped` false only Allow and Deny are
        offered — nothing to remember. */
-    _approve({ title, detail, abortSignal, scoped = false }) {
+    _approve({ title, detail, abortSignal, scoped = false, danger = false, sid = null }) {
+        /* A potentially destructive confirmation gets a short warning sound regardless of
+           window focus, the bell toggle and the toast setting: the card asks before something
+           irreversible runs. The chat webview plays it (Chromium in VS Code, no child process).
+           Other approval cards stay silent. An already-aborted turn shows no card at all, so it
+           stays silent too. */
+        if (abortSignal && abortSignal.aborted) return Promise.resolve(false);
+        if (danger) {
+            try { this._post({ type: 'playSound', kind: 'warn' }); } catch {}
+        }
         const id = 'ap' + (++this._approvalSeq);
         return new Promise((resolve) => {
             let settled = false;
@@ -335,6 +348,34 @@ class ToolExecutor {
                 type: 'approvalRequest', id, title, detail,
                 scoped: scoped === true, timeoutMs: this._approvalTimeoutMs,
             });
+            /* A confirmation nobody sees just expires in 30 s: mirror the card to a desktop
+               toast when the window is minimised (same bell toggle as the turn toast). A visible
+               but unfocused window keeps just the in-chat card — plus the warning sound for a
+               destructive command. The toast body never prints the command itself: the Windows
+               notification centre is not the place for it. */
+            try {
+                const ncfg = vscode.workspace.getConfiguration('deepseekAgent');
+                if (ncfg.get('notifyOnTurnEnd') !== false
+                    && vscode.window.state && vscode.window.state.focused === false && isViewHidden()) {
+                    const { notifyOs, clickTarget } = require('./notify-os');
+                    const wf = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+                    /* The toast names the session and the turn, never the command or the path;
+                       a destructive confirmation says what kind of gate it is, the rest stay
+                       deliberately vague. */
+                    const info = this._sessionInfo(sid);
+                    const sessTitle = (info && info.title) || t('sessionUntitled');
+                    const turnNo = ((info && info.turns) || 0) + 1;
+                    notifyOs({
+                        title: 'Deep Copilot — confirmation needed',
+                        body: `${sessTitle} — turn #${turnNo} ${danger
+                            ? 'want exec potentially destructive command'
+                            : 'want confirmation'}`.slice(0, 160),
+                        activate: ncfg.get('toastClickFocus') !== false
+                            ? clickTarget(vscode.env && vscode.env.uriScheme, wf && wf.uri ? wf.uri.fsPath : '') : '',
+                        long: true,
+                    });
+                }
+            } catch { /* a notification must never break an approval */ }
         });
     }
 
@@ -564,7 +605,7 @@ class ToolExecutor {
                 : name === 'apply_patch'
                     ? `${t('writeFileLabel')}(patch)`
                     : `${t('writeFileLabel')}${args.path} (str_replace)`;
-            const answer = await this.requestApproval(desc, abortSignal);
+            const answer = await this.requestApproval(desc, abortSignal, run && run.sessionId || null);
             if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
             if (!answer) return t('deniedByUser');
             approvalNote = 'once';
@@ -575,7 +616,7 @@ class ToolExecutor {
            one command and let the two answers disagree. */
         if (name === 'run_shell' && approvalMode === 'manual' && !skipApproval &&
             !require('../tools/shell').isDangerous(String(args.command || ''))) {
-            const answer = await this.requestApproval(`${t('runCmdLabel')}${args.command}${args.cwd ? ` (cwd: ${args.cwd})` : ''}`, abortSignal);
+            const answer = await this.requestApproval(`${t('runCmdLabel')}${args.command}${args.cwd ? ` (cwd: ${args.cwd})` : ''}`, abortSignal, run && run.sessionId || null);
             if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
             if (!answer) return t('deniedByUser');
             approvalNote = 'once';
@@ -585,7 +626,7 @@ class ToolExecutor {
         // Always confirm with the user unless explicitly auto-approved.
         if (name === 'skill_create' && approvalMode === 'manual' && !skipApproval) {
             const desc = `${t('createSkillLabel')}"${args && args.name || '?'}" — ${args && args.description || ''}`;
-            const answer = await this.requestApproval(desc, abortSignal);
+            const answer = await this.requestApproval(desc, abortSignal, run && run.sessionId || null);
             if (answer === 'timeout') return this._timeoutMessage('deniedByTimeout');
             if (!answer) return t('deniedByUser');
             approvalNote = 'once';
@@ -711,6 +752,8 @@ class ToolExecutor {
                     detail: cmd,
                     abortSignal: sig || abortSignal,
                     scoped: true,
+                    danger: true,
+                    sid: run && run.sessionId || null,
                 }),
             };
             // The question that put the model here, so a web search can read the intent rather

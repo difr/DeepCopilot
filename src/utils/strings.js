@@ -111,6 +111,7 @@ const STRINGS = {
     wvApprovalMode:      'Approval Mode',
     wvInteractionMode:   'Interaction Mode',
     wvFastThinking:      'Fast thinking — fold reasoning sections while a turn runs',
+    wvNotifyTurnEnd:     'Desktop notifications (turn finished, confirmation needed) — toasts when the VS Code window is minimised, a sound whenever a turn ends unfocused',
     wvBalanceRefresh:    'Click to refresh',
     wvBalanceInit:       '💰 Checking...',
 
