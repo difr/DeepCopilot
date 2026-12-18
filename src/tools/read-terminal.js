@@ -22,6 +22,8 @@ const {
     findTerminalByName,
     listTerminals,
     _cleanLine,
+    _commitFrame,
+    _pendingText,
 } = require('./terminal-monitor');
 
 const DEFAULT_MAX_BYTES = 16 * 1024;
@@ -57,13 +59,15 @@ function _lastLineNumber(rec) {
 
 /** Stored lines of an execution in ascending order, as { n, t, partial }. */
 function _visibleLines(rec, afterLine = -1) {
+    /* An uncommitted repaint frame lives only in the mini-VT cursor — settle it before reading. */
+    _commitFrame(rec);
     const out = [];
     (rec.head || []).forEach((t, i) => { const n = i + 1; if (n > afterLine) out.push({ n, t }); });
     const tailFirst = rec.totalLines - (rec.tail || []).length + 1;
     (rec.tail || []).forEach((t, i) => { const n = tailFirst + i; if (n > afterLine) out.push({ n, t }); });
     if (rec.pending) {
         const n = rec.totalLines + 1;
-        if (n > afterLine) out.push({ n, t: _cleanLine(rec.pending), partial: true });
+        if (n > afterLine) out.push({ n, t: _pendingText(rec), partial: true });
     }
     return out;
 }

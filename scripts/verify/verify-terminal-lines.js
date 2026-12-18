@@ -171,15 +171,15 @@ function makeRec(cap, running) {
 {
     const rec = makeRec({ total: 8192, head: 8192 }, true);
     _pushChunk(rec, '\u001b]633;C\u0007hello\n');                       // OSC 633 marker (BEL-terminated)
-    _pushChunk(rec, 'SQL> \u001b[17;6Hс\u001b[17;7Hщ\n');               // cursor addressing echo
+    _pushChunk(rec, 'SQL> \u001b[3D\u001b[2CX\n');                      // cursor left, right twice, overwrite
     ok('OSC 633 is gone', rec.head[0] === 'hello', JSON.stringify(rec.head[0]));
-    ok('CSI cursor moves are gone', rec.head[1] === 'SQL> сщ', JSON.stringify(rec.head[1]));
+    ok('horizontal cursor moves rewrite the row in place', rec.head[1] === 'SQL>X', JSON.stringify(rec.head[1]));
     ok('stripping does not change the line count', rec.totalLines === 2, String(rec.totalLines));
 
     const rec2 = makeRec({ total: 8192, head: 8192 }, true);
-    _pushChunk(rec2, 'before \u001b[17;');                              // sequence split across chunks
-    _pushChunk(rec2, '6Hafter\n');
-    ok('a sequence split across chunks is still stripped', rec2.head[0] === 'before after', JSON.stringify(rec2.head[0]));
+    _pushChunk(rec2, 'before \u001b[2');                                // escape split across chunks
+    _pushChunk(rec2, 'Dafter\n');
+    ok('a sequence split across chunks still lands on the cursor', rec2.head[0] === 'beforafter', JSON.stringify(rec2.head[0]));
 
     const rec3 = makeRec({ total: 8192, head: 8192 }, true);
     _pushChunk(rec3, 'x\u001b]0;title');
@@ -260,6 +260,95 @@ function makeRec(cap, running) {
     ok('the marker sits between the last head line and the first tail line',
         around[gi - 1] === all[jumpAt - 1].t && around[gi + 1] === all[jumpAt].t,
         JSON.stringify([around[gi - 1], around[gi + 1]]));
+}
+
+/* ── 15. Mini-VT: a screen repaint rewrites rows instead of gluing them into one line ─────── */
+{
+    /* Full-screen repaint: home, then absolute rows 1..4 with the prompt as the bottom row and
+       no newlines — exactly the shape ConPTY uses when it redraws the screen (e.g. chcp). */
+    const rec = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec, 'row A\nrow B\nrow C\n SYSTEM@CI2> ');
+    ok('before the repaint the lines are in order', rec.totalLines === 3 && rec.pending === ' SYSTEM@CI2> ',
+        JSON.stringify([rec.totalLines, rec.pending]));
+
+    _pushChunk(rec, '\u001b[1;1Hrow A\u001b[2;1Hrow B\u001b[3;1Hrow C\u001b[4;1H SYSTEM@CI2> ');
+    _pushChunk(rec, "select 'Тест' from dual;\n");
+
+    const lines = _visibleLines(rec, -1).map(l => l.t);
+    ok('the repaint overwrote the rows, one clean line each',
+        JSON.stringify(lines) === JSON.stringify(['row A', 'row B', 'row C', " SYSTEM@CI2> select 'Тест' from dual;"]),
+        JSON.stringify(lines));
+    ok('no glued phantom line appears', lines.every(t => t.length < 80) && !rec.output.includes('row Arow B'),
+        rec.output.slice(0, 160));
+    ok('the repaint did not create extra lines', rec.totalLines === 4, String(rec.totalLines));
+
+    /* Same repaint with an updated row: the line is rewritten in place, count unchanged; the
+       uncommitted frame is settled by the reader (`_visibleLines` commits it). */
+    const rec2 = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec2, 'row A\nrow B\nrow C\n SYSTEM@CI2> ');
+    _pushChunk(rec2, '\u001b[1;1Hrow A\u001b[2;1Hrow B2\u001b[3;1Hrow C\u001b[4;1H SYSTEM@CI2> ');
+    const lines2 = _visibleLines(rec2, -1).map(l => l.t);
+    ok('a repaint with new text edits the existing rows',
+        JSON.stringify(lines2) === JSON.stringify(['row A', 'row B2', 'row C', ' SYSTEM@CI2> ']),
+        JSON.stringify(lines2));
+    ok('the repaint keeps the line numbers stable', rec2.totalLines === 3, String(rec2.totalLines));
+}
+
+/* ── 16. Mini-VT: columns, erase, backspace, relative row moves ────────────────────────────── */
+{
+    const rec = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec, 'abcdef\u001b[3GXY\n');
+    ok('ESC[G addresses a column and typing over it overwrites', rec.head[0] === 'abXYef', JSON.stringify(rec.head[0]));
+
+    _pushChunk(rec, 'abcdefgh\u001b[4G\u001b[K\n');
+    ok('ESC[K truncates the row at the cursor', rec.head[1] === 'abc', JSON.stringify(rec.head[1]));
+
+    _pushChunk(rec, 'abcdefgh\u001b[6G\u001b[1K\n');
+    ok('ESC[1K blanks up to the cursor', rec.head[2] === '     fgh', JSON.stringify(rec.head[2]));
+
+    _pushChunk(rec, 'abc\b\bX\n');
+    ok('backspace steps back and typing overwrites', rec.head[3] === 'aXc', JSON.stringify(rec.head[3]));
+
+    _pushChunk(rec, '12345\u001b[2D9\n');
+    ok('ESC[2D moves left and typing overwrites', rec.head[4] === '12395', JSON.stringify(rec.head[4]));
+
+    _pushChunk(rec, 'abcdefgh\u001b[3G\u001b[2X\n');
+    ok('ESC[X blanks cells without moving the rest', rec.head[5] === 'ab  efgh', JSON.stringify(rec.head[5]));
+}
+{
+    const rec = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec, 'one\ntwo\nthree\n');
+    _pushChunk(rec, '\u001b[A\u001b[1GTHREE\u001b[B\u001b[1G');   // up to the last completed line, edit, back down
+    _pushChunk(rec, ' pending\n');
+    const lines = _visibleLines(rec, -1).map(l => l.t);
+    ok('ESC[A/B reach the recent completed lines and edit them in place',
+        JSON.stringify(lines) === JSON.stringify(['one', 'two', 'THREE', ' pending']),
+        JSON.stringify(lines));
+}
+
+/* ── 17. Hostile CSI parameters are clamped; a CR on an older row never trims the prompt ─── */
+{
+    const t0 = Date.now();
+    const rec = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec, 'x\u001b[999999999Gy\u001b[999999999X\n');   // MAX_COL is 4096 inside the capture
+    const dt = Date.now() - t0;
+    ok('a huge column address pads at most the clamp, quickly',
+        dt < 500 && rec.head[0].length <= 2 * 4096 + 8, JSON.stringify([dt, rec.head[0].length]));
+
+    const rec2 = makeRec({ total: 8192, head: 8192 }, true);
+    const t1 = Date.now();
+    _pushChunk(rec2, '\u001b[999999999Hz\n');                    // MAX_ROWS is 1024 inside the capture
+    ok('a huge row address is clamped (no giant frame, no hang)',
+        Date.now() - t1 < 500 && rec2.totalLines === 1 && rec2.head[0] === 'z',
+        JSON.stringify([Date.now() - t1, rec2.totalLines, rec2.head[0] && rec2.head[0].slice(0, 40)]));
+}
+{
+    const rec = makeRec({ total: 8192, head: 8192 }, true);
+    _pushChunk(rec, 'done\nprompt> ');
+    _pushChunk(rec, '\u001b[A\rX\u001b[B\n');    // edit the completed row through CR, then finish the prompt
+    const lines = _visibleLines(rec, -1).map(l => l.t);
+    ok('a CR on an older row does not trim the open line',
+        JSON.stringify(lines) === JSON.stringify(['Xone', 'prompt> ']), JSON.stringify(lines));
 }
 
 console.log(fails ? `\n${fails} FAIL` : '\nno FAIL');

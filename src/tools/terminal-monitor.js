@@ -238,15 +238,17 @@ function _cleanLine(line) {
     return s;
 }
 
-// ─── capture ring (pure) ─────────────────────────────────────────────────────
+// ─── capture ring (pure) ────────────────────────────────────────────────────────────────────
 // Lines are the unit. A line is never split between the head and the tail, and a line number is
 // assigned once and never reused — so a reader's cursor stays valid while the ring rolls under it.
 //   head[]     completed lines kept from the start (first `headLimit` bytes of the stream)
-//   tail[]     completed lines from the rolling end (last `tailBytes` up to `tailLimit`)
+//   tail[]     completed lines from the rolling end (last `tailLimit` bytes)
 //   pending    the line still being written; its number is totalLines + 1
 //   totalLines completed lines so far (line numbers are 1-based)
 //   dropped    lines discarded between head and tail
 //   escBuf     the tail of a control sequence split across chunks
+//   scr        mini-VT cursor: `cr` rows above the open line (0 = on pending), `cc` column,
+//              `frame` — the repaint being collected by cursor addressing (see below)
 function _newCapture(cap) {
     return {
         capBytes:  cap.total,
@@ -258,6 +260,7 @@ function _newCapture(cap) {
         escBuf: '',
         totalLines: 0,
         dropped: 0,
+        scr: { cr: 0, cc: 0, frame: null, bareCr: false, crEol: false, crWritten: 0 },
     };
 }
 
@@ -278,31 +281,249 @@ function _captureLine(rec, line) {
     }
 }
 
+// ─── mini VT for cursor-addressed output ────────────────────────────────────────────────────
+// Without this, any redraw — ConPTY repainting the screen, a prompt echoed with cursor
+// positioning, `chcp` — was stripped to bare text and glued into one long phantom line
+// ("conn system@ci2exit ... @load_dict_settings.sqlcommit;" all in a row). The capture keeps a
+// cursor and lets those sequences overwrite what is already there:
+//   text writes at the column, `\r` returns to column 0, `\b` steps back, `\t` is a cell;
+//   ESC[G/C/D move horizontally, ESC[K erases part of the row, ESC[X blanks cells;
+//   ESC[A/B/E/F move between the open line and the recent completed lines (rows above
+//   `pending` are editable — head/tail entries are mutated in place);
+//   ESC[..H (CUP) starts a *frame*: absolute rows collected separately so a full-screen repaint
+//   replaces the last K rows bottom-up (bottom row becomes the open line) instead of appending
+//   the whole screen again. The frame is committed on the next line feed, on a new home, and
+//   whenever the record is read (`_renderOutput`, `getRecentExecutions`, `_visibleLines`).
+const MAX_COL = 4096;    // CSI parameters are untrusted input: cursor columns and padding stop here
+const MAX_ROWS = 1024;   // …and a repaint frame never addresses more rows than this
+function _screen(rec) {
+    if (!rec.scr) rec.scr = { cr: 0, cc: 0, frame: null, bareCr: false, crEol: false, crWritten: 0 };
+    return rec.scr;
+}
+/* A line rewritten through bare `\r` keeps the classic "last frame" capture: trailing leftovers of
+   a longer previous frame are cut at the length written since the last CR, unless the CR merely
+   ended a CRLF line. */
+function _pendingText(rec) {
+    const sc = _screen(rec);
+    if (sc.bareCr && !sc.crEol) return rec.pending.slice(0, Math.max(0, sc.crWritten));
+    return _cleanLine(rec.pending);
+}
+function _resetCr(rec) {
+    const sc = _screen(rec);
+    sc.bareCr = false; sc.crEol = false; sc.crWritten = 0;
+}
+function _getLine(rec, num) {
+    if (num < 1) return null;
+    const tailStart = rec.totalLines - rec.tail.length + 1;
+    if (num >= tailStart && num <= rec.totalLines) return rec.tail[num - tailStart];
+    if (num <= rec.head.length) return rec.head[num - 1];
+    return null;
+}
+function _setLine(rec, num, text) {
+    if (num < 1) return false;
+    const tailStart = rec.totalLines - rec.tail.length + 1;
+    if (num >= tailStart && num <= rec.totalLines) { rec.tail[num - tailStart] = text; return true; }
+    if (num <= rec.head.length) { rec.head[num - 1] = text; return true; }
+    return false;
+}
+function _rowGet(rec) {
+    const sc = _screen(rec);
+    if (sc.cr <= 0) return rec.pending;
+    return _getLine(rec, rec.totalLines - sc.cr + 1);
+}
+function _rowSet(rec, text) {
+    const sc = _screen(rec);
+    if (sc.cr <= 0) { rec.pending = text; return; }
+    _setLine(rec, rec.totalLines - sc.cr + 1, text);
+}
+function _writeAt(s, c, ch) {
+    if (c >= s.length) return s + ' '.repeat(Math.min(c - s.length, MAX_COL)) + ch;
+    return s.slice(0, c) + ch + s.slice(c + ch.length);
+}
+function _eraseRow(s, c, mode) {
+    if (mode === 1) return ' '.repeat(Math.min(c, s.length)) + s.slice(c);
+    if (mode === 2) return '';
+    return s.slice(0, c);
+}
+function _frameRow(f) {
+    if (f.rows[f.fr] === undefined) f.rows[f.fr] = '';
+    return f.rows[f.fr];
+}
+function _putChar(rec, ch) {
+    const sc = _screen(rec);
+    if (sc.frame) {
+        const f = sc.frame;
+        f.rows[f.fr] = _writeAt(_frameRow(f), f.fc, ch);
+        f.fc += ch.length;
+        return;
+    }
+    const row = _rowGet(rec);
+    if (row == null) { sc.cc += ch.length; return; }
+    _rowSet(rec, _writeAt(row, sc.cc, ch));
+    sc.cc += ch.length;
+    /* The bare-CR trim describes the open line only: edits of older rows must not touch it. */
+    if (sc.cr === 0 && sc.bareCr) { sc.crEol = false; sc.crWritten = Math.max(sc.crWritten, sc.cc); }
+}
+function _cr(rec) {
+    const sc = _screen(rec);
+    if (sc.frame) { sc.frame.fc = 0; return; }
+    sc.cc = 0;
+    if (sc.cr === 0) { sc.bareCr = true; sc.crEol = true; sc.crWritten = 0; }
+}
+function _bs(rec) {
+    const sc = _screen(rec);
+    if (sc.frame) { if (sc.frame.fc > 0) sc.frame.fc--; }
+    else if (sc.cc > 0) sc.cc--;
+}
+function _commitFrame(rec) {
+    const sc = _screen(rec);
+    const f = sc.frame;
+    if (!f) return;
+    sc.frame = null;
+    rec._cache = null;
+    _resetCr(rec);
+    const K = Math.min(f.rows.length, MAX_ROWS);
+    if (!K) { sc.cr = 0; sc.cc = 0; return; }
+    for (let r = 0; r < K; r++) {
+        const text = f.rows[r];
+        if (text === undefined) continue;
+        if (r === K - 1) {
+            rec.pending = text;
+        } else {
+            _setLine(rec, rec.totalLines - ((K - 1) - r) + 1, text);
+        }
+    }
+    sc.cr = Math.max(0, (K - 1) - Math.min(f.fr, K - 1));
+    sc.cc = f.fc;
+}
+function _lf(rec) {
+    const sc = _screen(rec);
+    if (sc.frame) _commitFrame(rec);
+    if (sc.cr > 0) { sc.cr--; sc.cc = 0; return; }
+    _captureLine(rec, _pendingText(rec));
+    rec.pending = '';
+    sc.cc = 0;
+    _resetCr(rec);
+}
+function _csi(rec, params, final) {
+    if (params && (params[0] === '?' || params[0] === '>' || params[0] === '=' || params[0] === '<')) return;
+    const nums = params ? params.split(';').map(x => parseInt(x, 10)) : [];
+    const n0 = Number.isFinite(nums[0]) ? nums[0] : 0;
+    const n1 = n0 > 0 ? n0 : 1;
+    const sc = _screen(rec);
+    const f = sc.frame;
+    const colGet = () => (f ? f.fc : sc.cc);
+    const colSet = (v) => { const n = Math.max(0, Math.min(v, MAX_COL)); if (f) f.fc = n; else sc.cc = n; };
+    switch (final) {
+        case 'm': return;                                             // SGR styling — text only
+        case 'A': if (f) f.fr = Math.max(0, f.fr - n1); else sc.cr = Math.min(sc.cr + n1, rec.totalLines); return;
+        case 'B': if (f) f.fr = Math.min(f.fr + n1, MAX_ROWS - 1); else sc.cr = Math.max(0, sc.cr - n1); return;
+        case 'C': colSet(colGet() + n1); return;
+        case 'D': colSet(colGet() - n1); return;
+        case 'E': if (f) f.fr = Math.min(f.fr + n1, MAX_ROWS - 1); else sc.cr = Math.max(0, sc.cr - n1); colSet(0); return;
+        case 'F': if (f) f.fr = Math.max(0, f.fr - n1); else sc.cr = Math.min(sc.cr + n1, rec.totalLines); colSet(0); return;
+        case 'G': colSet(n1 - 1); return;
+        case 'H': case 'f': {
+            const r = Math.min(n1 - 1, MAX_ROWS - 1);
+            const c = Math.min((Number.isFinite(nums[1]) && nums[1] > 0) ? nums[1] - 1 : 0, MAX_COL);
+            if (f) {
+                if (r === 0 && f.rows.length) { _commitFrame(rec); sc.frame = { rows: [], fr: 0, fc: c }; }
+                else { f.fr = r; f.fc = c; }
+            } else {
+                sc.frame = { rows: [], fr: r, fc: c };
+            }
+            return;
+        }
+        case 'K': {
+            if (f) { f.rows[f.fr] = _eraseRow(_frameRow(f), f.fc, n0); return; }
+            const row = _rowGet(rec);
+            if (row != null) _rowSet(rec, _eraseRow(row, sc.cc, n0));
+            return;
+        }
+        case 'J': {
+            if (f) {
+                if (n0 === 2) { f.rows = []; f.fr = 0; f.fc = 0; }
+                else f.rows[f.fr] = _eraseRow(_frameRow(f), f.fc, n0 === 1 ? 1 : 0);
+                return;
+            }
+            const row = _rowGet(rec);
+            if (row == null) return;
+            if (n0 === 2) { _rowSet(rec, ''); sc.cc = 0; }
+            else _rowSet(rec, _eraseRow(row, sc.cc, n0 === 1 ? 1 : 0));
+            return;
+        }
+        case 'X': {
+            const count = Math.min(n1, MAX_COL);
+            const spaces = ' '.repeat(count);
+            if (f) {
+                let row = _frameRow(f);
+                if (row.length < f.fc) row += ' '.repeat(f.fc - row.length);
+                f.rows[f.fr] = row.slice(0, f.fc) + spaces + row.slice(f.fc + count);
+                return;
+            }
+            const row = _rowGet(rec);
+            if (row == null) return;
+            let s = row;
+            if (s.length < sc.cc) s += ' '.repeat(sc.cc - s.length);
+            _rowSet(rec, s.slice(0, sc.cc) + spaces + s.slice(sc.cc + count));
+            return;
+        }
+        default: return;
+    }
+}
+
 function _pushChunk(rec, chunk) {
-    const cleaned = _stripControls((rec.escBuf || '') + String(chunk || ''));
-    rec.escBuf = cleaned.carry;
-    const parts = (rec.pending + cleaned.out).split('\n');
-    /* The unfinished line keeps its raw CRs: a '\r' that ends a chunk is an overwrite waiting for
-       the next chunk, and cleaning it here would glue the frames together ("10%50%"). _cleanLine
-       runs on completion and on display (see _renderOutput / getRecentExecutions). */
-    rec.pending = parts.pop();
-    for (const line of parts) _captureLine(rec, _cleanLine(line));
+    const s = (rec.escBuf || '') + String(chunk || '');
+    rec.escBuf = '';
+    let i = 0;
+    while (i < s.length) {
+        const ch = s[i];
+        if (ch === '\u001b') {
+            if (i + 1 >= s.length) { rec.escBuf = s.slice(i); break; }
+            const nx = s[i + 1];
+            if (nx === '[') {
+                let j = i + 2;
+                while (j < s.length && s[j] >= '0' && s[j] <= '?') j++;
+                while (j < s.length && s[j] >= ' ' && s[j] <= '/') j++;
+                if (j >= s.length) { rec.escBuf = s.slice(i); break; }
+                if (s[j] >= '@' && s[j] <= '~') { _csi(rec, s.slice(i + 2, j), s[j]); i = j + 1; continue; }
+                i = j + 1; continue;
+            }
+            if (nx === ']') {
+                let j = i + 2;
+                while (j < s.length && s[j] !== '\u0007' && !(s[j] === '\u001b' && s[j + 1] === '\\')) j++;
+                if (j >= s.length) { rec.escBuf = s.slice(i); break; }
+                i = s[j] === '\u0007' ? j + 1 : j + 2;
+                continue;
+            }
+            if (nx >= '0' && nx <= '~') { i += 2; continue; }
+            i++; continue;
+        }
+        if (ch === '\n') { _lf(rec); i++; continue; }
+        if (ch === '\r') { _cr(rec); i++; continue; }
+        if (ch === '\b') { _bs(rec); i++; continue; }
+        if (ch === '\t') { _putChar(rec, '\t'); i++; continue; }
+        if (ch < ' ') { i++; continue; }
+        _putChar(rec, ch); i++;
+    }
     /* A single line without a newline must not grow without bound either. */
     if (rec.pending.length > rec.capBytes) {
-        _captureLine(rec, _cleanLine(rec.pending));
+        _captureLine(rec, rec.pending);
         rec.pending = '';
+        const sc = _screen(rec); sc.cr = 0; sc.cc = 0;
     }
     if (rec.dropped > 0) rec.truncated = true;
     rec._cache = null;
 }
 
 function _renderOutput(rec) {
+    _commitFrame(rec);
     const parts = [];
     if (rec.head.length) parts.push(rec.head.join('\n'));
     if (rec.dropped > 0) parts.push(`... [${rec.dropped} lines dropped] ...`);
     if (rec.tail.length) parts.push(rec.tail.join('\n'));
     let s = parts.join('\n');
-    const pend = rec.pending ? _cleanLine(rec.pending) : '';
+    const pend = rec.pending ? _pendingText(rec) : '';
     if (pend) s = s ? `${s}\n${pend}` : pend;
     return s;
 }
@@ -467,11 +688,14 @@ function getRecentExecutions(terminal, lastN = 3) {
     const list = _buffers.get(t) || [];
     const n = Math.max(1, Math.min(MAX_EXECUTIONS_PER_TERMINAL, lastN | 0 || 3));
     const slice = list.slice(-n);
-    return slice.map(r => ({
-        ...r,
-        terminalName: t.name || '',
-        terminalId:   _terminalId(t),
-    }));
+    return slice.map(r => {
+        try { _commitFrame(r); } catch { /* never let a repaint frame break a read */ }
+        return {
+            ...r,
+            terminalName: t.name || '',
+            terminalId:   _terminalId(t),
+        };
+    });
 }
 
 /**
@@ -517,4 +741,6 @@ module.exports = {
     MAX_EXECUTIONS_PER_TERMINAL,
     MAX_BYTES_PER_EXECUTION,
     _cleanLine,
+    _commitFrame,
+    _pendingText,
 };
