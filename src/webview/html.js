@@ -134,7 +134,6 @@ function buildWebviewHtml(webview, extensionUri, build) {
     </div>
     <div id="at-chips"></div>
     <div id="inp-row">
-      <div id="skill-notice"></div>
       <textarea id="inp" rows="1" placeholder="${ui.inputPh}"></textarea>
     </div>
     <div id="composer-bar">

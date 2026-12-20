@@ -3,8 +3,8 @@
   try { vscode = acquireVsCodeApi(); } catch(e) { document.body.innerHTML += "<div style=\"color:red;padding:10px\">vscode API error: "+e.message+"</div>"; return; }
   var msgs = document.getElementById("main");
   var thk  = document.getElementById("thk");
-  var skillNoticeEl = document.getElementById("skill-notice");
   var inp  = document.getElementById("inp");
+  var _inpPhDefault = inp ? (inp.placeholder || "") : "";
   var sbtn = document.getElementById("sbtn");
   var es   = document.getElementById("es");
   var settingsBtn = document.getElementById("ft-stg");
@@ -1258,7 +1258,7 @@
       .replace(/\n{3,}/g, "\n\n")
       .trim();
   }
-  function add(role, text, ts){
+  function add(role, text, ts, skill){
     if (es) es.style.display = "none";
     var d = document.createElement("div");
     if (role === "user"){
@@ -1267,8 +1267,12 @@
       d.className = "msgU";
       d.dataset.msgIdx = idx;
       d.dataset.origText = text || "";
+      if (skill) d.dataset.skill = skill;
       var shown = userShownText(text);
-      d.innerHTML = "<div class=\"msgU-body\">" + escHtml(shown) + "</div>" + userActsHtml(ts);
+      var skillHtml = skill
+        ? '<div class="msgU-skill"><span class="skill-badge">' + escHtml('skill:' + skill) + '</span></div>'
+        : '';
+      d.innerHTML = skillHtml + "<div class=\"msgU-body\">" + escHtml(shown) + "</div>" + userActsHtml(ts);
     } else { d.className = "err"; d.textContent = text; }
     if (thk && thk.parentNode === msgs) msgs.insertBefore(d, thk); else msgs.appendChild(d);
     ascroll();
@@ -2385,14 +2389,15 @@
   var SLASH_CMDS = [
     { name: "/explain",  desc: "Explain what the code does",       expand: "Explain the following code in detail — its purpose, key logic, and potential issues:\n\n" },
     { name: "/fix",      desc: "Find and fix bugs",                expand: "Review the following code, find bugs or potential issues, and provide a fixed version:\n\n" },
-    { name: "/tests",    desc: "Write unit tests",                 expand: "Write comprehensive unit tests for the following code, covering normal paths and edge cases:\n\n" },
     { name: "/doc",      desc: "Add documentation / comments",     expand: "Add documentation comments (JSDoc/docstring etc., per language conventions) to the following code:\n\n" },
     { name: "/refactor", desc: "Refactor for clarity/performance", expand: "Refactor the following code to improve readability, modularity, and performance. Explain each change:\n\n" },
     { name: "/context",  desc: "Detailed token breakdown",         expand: "/context" },
     { name: "/compact",  desc: "Summarise conversation history",   expand: "/compact " },
     { name: "/fork",     desc: "Branch this session",              expand: "/fork " },
     { name: "/clear",    desc: "Clear the current session",         expand: "__CLEAR__" },
+    { name: "/skills",   desc: "Choose a skill",                    expand: "/skill:" },
   ];
+  var SKILLS = [];   // [{ name, desc, hint }] — invoked as /skill:<name>, picked via /skills
   var AT_CMDS = [
     { name: "@file",      desc: "Attach active editor file",      action: "refEditor" },
     { name: "@selection", desc: "Attach selected code in editor", action: "refSelection" },
@@ -2421,20 +2426,15 @@
   var liveSelection = null; // { path, content, startLine, endLine, lang } — auto-synced with editor selection
   var _liveDismissedKey = null; // key of the selection the user explicitly dismissed via ×
   var _pendingAttachments = null; // snapshot of chips at send time, used to render in the sent bubble
-  var pendingSkill  = null; // { name, content } — staged skill chip
-
-  function renderSkillNotice() {
-    if (!skillNoticeEl) return;
-    if (pendingSkill) {
-      skillNoticeEl.style.display = "inline-flex";
-      skillNoticeEl.innerHTML = '/' + pendingSkill.name + ' <button class="skill-notice-x" title="Remove">×</button>';
-    } else {
-      skillNoticeEl.style.display = "none";
-      skillNoticeEl.innerHTML = "";
-    }
-  }
+  var pendingSkill  = null; // { name, hint } — staged skill chip; hint feeds the input placeholder
 
   function renderChips() {
+    /* While a skill chip is staged, the empty input hints at the skill's argument-hint
+       (SKILL.md frontmatter) instead of the generic placeholder; removing the chip restores it. */
+    if (inp) {
+      var ph = (pendingSkill && pendingSkill.hint) ? pendingSkill.hint : _inpPhDefault;
+      if (inp.placeholder !== ph) inp.placeholder = ph;
+    }
     if (!atChipsEl) return;
     var liveHtml = '';
     if (liveSelection) {
@@ -2483,10 +2483,14 @@
         '<span class="chip-name">' + escHtml(name) + '</span>' + trailLabel +
         '<button class="chip-x" data-i="'+i+'" title="Remove">×</button></span>';
     }).join('');
-    var combined = liveHtml + html;
+    var skillHtml = pendingSkill
+      ? '<span class="chip chip-skill" title="Skill"><span class="chip-name">' +
+        escHtml('skill:' + pendingSkill.name) + '</span>' +
+        '<button class="chip-x chip-x-skill" title="Remove">×</button></span>'
+      : '';
+    var combined = skillHtml + liveHtml + html;
     if (!combined) { atChipsEl.innerHTML = ""; atChipsEl.style.display = "none"; }
     else { atChipsEl.style.display = "flex"; atChipsEl.innerHTML = combined; }
-    renderSkillNotice();
   }
 
   function removeChip(i) {
@@ -2497,18 +2501,14 @@
   atChipsEl && atChipsEl.addEventListener("click", function(e){
     var btn = e.target.closest(".chip-x");
     if (!btn) return;
+    if (btn.classList.contains("chip-x-skill")) {
+      pendingSkill = null; renderChips(); return;
+    }
     if (btn.classList.contains("chip-x-live")) {
       if (liveSelection) _liveDismissedKey = liveSelection.path + ':' + liveSelection.startLine + ':' + liveSelection.endLine;
       liveSelection = null; renderChips(); return;
     }
     removeChip(parseInt(btn.getAttribute("data-i"), 10));
-  });
-
-  skillNoticeEl && skillNoticeEl.addEventListener("click", function(e){
-    var btn = e.target.closest(".skill-notice-x");
-    if (!btn) return;
-    pendingSkill = null;
-    renderChips();
   });
 
   function requestFileContent(path) {
@@ -2572,15 +2572,14 @@
     var it = popItems[popSel];
     if (popKind === "slash"){
       if (it.expand === "__CLEAR__"){ hidePop(); inp.value = ""; cbt && cbt.click(); return; }
-      // Dynamic skill: stage as chip, let the user keep typing.
+      // Skills: stage a chip (skill:<name>), let the user keep typing the question.
       if (it._skill) {
-        // Remove the /skillname token from the input box, keep any text before it
         var before = inp.value.slice(0, popTrigStart);
         var after  = inp.value.slice(popTrigStart).replace(/^\S*\s?/, "");
         inp.value  = before + after;
         autosize();
         hidePop();
-        pendingSkill = { name: it.name.slice(1), content: it._skillContent || "" };
+        pendingSkill = { name: it._skillName || it.name.replace(/^\/skill:/, ""), hint: it.hint || "" };
         renderChips();
         setTimeout(function(){ inp.focus(); inp.setSelectionRange(before.length, before.length); }, 0);
         return;
@@ -2593,6 +2592,12 @@
       // Cursor after expansion text
       var pos = before.length + it.expand.length;
       autosize();
+      if (it.expand === "/skill:") {
+        // "/skills" only inserts the /skill: prefix: reopen the popup with the skill list.
+        hidePop();
+        setTimeout(function(){ inp.focus(); inp.setSelectionRange(pos, pos); detectTrigger(); }, 0);
+        return;
+      }
       setTimeout(function(){ inp.focus(); inp.setSelectionRange(pos, pos); }, 0);
     } else if (popKind === "at"){
       // Remove the @-token
@@ -2692,7 +2697,16 @@
     if (!token) { hidePop(); return; }
     if (token[0] === "/"){
       var q = token.slice(1).toLowerCase();
-      var matches = SLASH_CMDS.filter(function(c){ return c.name.slice(1).startsWith(q); });
+      if (q.indexOf("skill:") === 0){
+        var sq = q.slice(6);
+        var skMatches = SKILLS.filter(function(sk){ return sk.name.toLowerCase().startsWith(sq); })
+          .map(function(sk){
+            return { name: "/skill:" + sk.name, desc: sk.desc, hint: sk.hint, _skill: true, _skillName: sk.name };
+          });
+        showPop(skMatches, "slash", start);
+        return;
+      }
+      var matches = SLASH_CMDS.filter(function(c){ return c.name.slice(1).toLowerCase().startsWith(q); });
       showPop(matches, "slash", start);
     } else if (token[0] === "@"){
       var q2 = token.slice(1).toLowerCase();
@@ -2874,9 +2888,9 @@
       return (lead || "") + trail;
     }).trim();
     // Allow ref-only sends: when the user typed nothing but a #symbol:/#fetch:
-    // token, dispatching the ref alone is the obvious intent. Only abort the
-    // send when there is neither text nor any pending ref to forward.
-    if (!t && !(_pendingRefs && _pendingRefs.length)) return;
+    // token, dispatching the ref alone is the obvious intent. The same goes for a
+    // staged skill chip with no question. Abort only when nothing at all is there.
+    if (!t && !(_pendingRefs && _pendingRefs.length) && !pendingSkill) return;
     /* Push to history (dedupe consecutive duplicates); skip when text is empty. */
     histIdx = -1;
     histAlt = false;
@@ -3334,6 +3348,23 @@
       setPricingMode(m.mode);
     } else if (m.type === "playSound"){
       playSound(m.kind);
+    } else if (m.type === "restoreInput"){
+      /* The send never reached a user bubble (unknown skill, busy, no API key): hand the
+         text back to the composer so nothing typed is lost. Existing draft text is kept
+         below the restored message; a staged skill chip is restored unless one is staged. */
+      if (typeof m.text === "string" && m.text) {
+        inp.value = inp.value.trim() ? (m.text + "\n" + inp.value) : m.text;
+        autosize();
+      }
+      if (m.skillName && !pendingSkill) {
+        var _skHint = "";
+        for (var _si = 0; _si < SKILLS.length; _si++) {
+          if (SKILLS[_si].name === m.skillName) { _skHint = SKILLS[_si].hint || ""; break; }
+        }
+        pendingSkill = { name: m.skillName, hint: _skHint };
+        renderChips();
+      }
+      try { inp.focus(); var _rl = inp.value.length; inp.setSelectionRange(_rl, _rl); } catch(e){}
     } else if (m.type === "settingsLoaded"){
       _stgDsKeySet = !!m.dsKeySet;
       _stgOrigBaseUrl = m.baseUrl || '';
@@ -3366,7 +3397,7 @@
     } else if (m.type === "thinking"){
       thk.style.display = m.show ? "block" : "none";
     } else if (m.type === "userEcho"){
-      add("user", m.text || "", Date.now());
+      add("user", m.text || "", Date.now(), m.skill || null);
       if (_pendingAttachments && _pendingAttachments.length) {
         var _allU = msgs.querySelectorAll(".msgU");
         var _lastU = _allU[_allU.length - 1];
@@ -3953,7 +3984,7 @@
       var msgsArr = m.messages || [];
       for (var k=0; k<msgsArr.length; k++){
         var mm = msgsArr[k];
-        if (mm.role === "user") add("user", mm.text || "", mm.ts);
+        if (mm.role === "user") add("user", mm.text || "", mm.ts, mm.skill || null);
         else if (mm.role === "summary"){
           /* A compaction left behind a summary the model still carries. Shown
              collapsed, but with the fact and the body, so the panel never loses
@@ -4100,22 +4131,10 @@
         }
       }
     } else if (m.type === "skillList"){
-      // Merge dynamically discovered skills into SLASH_CMDS.
-      // Built-in static commands always take precedence; skills are appended.
-      var existingNames = SLASH_CMDS.map(function(c){ return c.name; });
-      (m.skills || []).forEach(function(sk){
-        var slashName = "/" + sk.name;
-        if (existingNames.indexOf(slashName) !== -1) return;
-        var shortDesc = sk.desc.length > 72 ? sk.desc.slice(0, 69) + "\u2026" : sk.desc;
-        SLASH_CMDS.push({
-          name:          slashName,
-          desc:          shortDesc,
-          hint:          sk.hint || "",
-          expand:        null,         // not used for skills
-          _skill:        true,         // marks this as a dynamic skill
-          _skillContent: sk.content || "", // full SKILL.md text (for chip staging)
-        });
-        existingNames.push(slashName);
+      // Skills are addressed as /skill:<name> (picked via /skills); they stay out of the static
+      // slash list so "/" keeps showing only the short command list.
+      SKILLS = (m.skills || []).map(function(sk){
+        return { name: sk.name, desc: sk.desc || "", hint: sk.hint || "" };
       });
     }
   });
@@ -4689,7 +4708,8 @@
     if (!editor) return;
     var ta = editor.querySelector("textarea");
     var newText = (ta.value || "").trim();
-    if (!newText){ exitEditMode(msgU, false); return; }
+    var skill = msgU.dataset.skill || "";
+    if (!newText && !skill){ exitEditMode(msgU, false); return; }
     var idx = Number(msgU.dataset.msgIdx);
     var allMsgU = msgs.querySelectorAll(".msgU");
     /* Editing cuts the history at this question: the turns below it refer to text that no longer
@@ -4731,7 +4751,7 @@
     _userMsgCount = idx;
     _editPendingIdx = -1;
     /* Tell extension to truncate AND resend in one step */
-    vscode.postMessage({ type: "editUserSubmit", index: idx, indexFromEnd: fromEnd, text: newText });
+    vscode.postMessage({ type: "editUserSubmit", index: idx, indexFromEnd: fromEnd, text: newText, skillName: skill || null });
   }
 
   /* Click delegation: code-block copy/insert buttons + file path links */

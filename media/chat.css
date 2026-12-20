@@ -302,9 +302,10 @@ body.drawer-open #session-backdrop{display:none!important}
 .chip-external{opacity:.65;border-style:dashed;background:transparent}
 .chip-external .chip-ico{color:var(--vscode-descriptionForeground,inherit)}
 #inp-row{display:flex;align-items:flex-start;width:100%}
-#skill-notice{display:none;align-items:center;gap:5px;background:#0074cc;color:#fff;border-radius:12px;padding:3px 8px 3px 11px;font-size:12px;font-weight:500;white-space:nowrap;flex-shrink:0;margin:8px 0 0 10px;align-self:flex-start}
-#skill-notice .skill-notice-x{background:none;border:none;color:#fff;cursor:pointer;font-size:15px;line-height:1;padding:0;opacity:.75}
-#skill-notice .skill-notice-x:hover{opacity:1}
+.chip-skill{background:var(--vscode-badge-background,#0074cc);color:var(--vscode-badge-foreground,#fff);border-color:transparent}
+.chip-skill .chip-name{font-family:var(--vscode-editor-font-family,monospace)}
+.msgU-skill{margin-bottom:4px}
+.skill-badge{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:10px;background:var(--vscode-badge-background,#0074cc);color:var(--vscode-badge-foreground,#fff);font-family:var(--vscode-editor-font-family,monospace)}
 .chip-x{background:none;border:none;color:inherit;cursor:pointer;font-size:13px;line-height:1;padding:0;opacity:.7;flex-shrink:0;margin-left:2px}
 .chip-x:hover{opacity:1}
 .chip.loading{opacity:.6}

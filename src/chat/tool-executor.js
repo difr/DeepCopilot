@@ -809,7 +809,18 @@ class ToolExecutor {
         // a synthetic read_file pair; skill_create is a pure file write but
         // also needs `run` for the Issue #146 skill-creator quality gate.
         if (name === 'skill_invoke')     return skillInvoke(args, run);
-        if (name === 'skill_create')     return skillCreate(args, run, tcId);
+        if (name === 'skill_create') {
+            const out = skillCreate(args, run, tcId);
+            /* The /skills popup list is normally pushed once on ready; refresh it right away so
+               a skill created mid-session is choosable without reloading the window. */
+            try {
+                const { discoverSkills } = require('../skills');
+                const { wsRoot } = require('../utils/paths');
+                const skills = discoverSkills(wsRoot()).map(s => ({ name: s.name, desc: s.desc, hint: s.hint }));
+                this._post({ type: 'skillList', skills });
+            } catch { /* non-fatal: a stale popup list must never break the tool result */ }
+            return out;
+        }
 
         // Watch + yield_turn: auto-resume primitives. Both need `run` for
         // session-scoped state (yield flag, watcher session binding).

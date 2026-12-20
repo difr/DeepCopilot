@@ -410,8 +410,12 @@ class ChatViewProvider {
                 // content from disk via discoverSkills() using msg.skillName as the key.
                 try {
                     const { discoverSkills } = require('../skills');
-                    const skills = discoverSkills().map(s => ({ name: s.name, desc: s.desc, hint: s.hint }));
-                    if (skills.length) this._post({ type: 'skillList', skills });
+                    /* Only skills applicable to this workspace (applies_to) are offered; the same
+                       filter guards the system-prompt index and skill_invoke. */
+                    const skills = discoverSkills(wsRoot()).map(s => ({ name: s.name, desc: s.desc, hint: s.hint }));
+                    /* Always posted, even when empty: a workspace without applicable skills must
+                       clear whatever list the webview kept from before. */
+                    this._post({ type: 'skillList', skills });
                 } catch { /* non-fatal: skill discovery failures must not break startup */ }
                 // Issue #97: push the current active editor as the initial chip
                 // so users see context immediately after the webview boots,
@@ -645,27 +649,32 @@ class ChatViewProvider {
                     await this._handleDiscussCommand(rawText.replace(/^#discuss\s*/, '').trim());
                     break;
                 }
-                let skillContent = null;
-                // msg.skillName is set when a skill chip was staged in the input box.
-                // Always resolve skill content from disk (via discoverSkills) — the webview
-                // does NOT carry the full SKILL.md body (it only has name/desc/hint for the UI).
-                if (msg.skillName) {
-                    try {
-                        const { discoverSkills } = require('../skills');
-                        const sk = discoverSkills().find(s => s.name === msg.skillName);
-                        if (sk) {
-                            const rawBody = sk.content.replace(/^---[\s\S]*?---\r?\n/, '').trim();
-                            const userArg = (msg.text || '').trim();
-                            const body = rawBody.includes('$ARGUMENTS')
-                                ? rawBody.replace(/\$ARGUMENTS/g, userArg)
-                                : rawBody + (userArg ? `\n\nUser argument: ${userArg}` : '');
-                            skillContent = { _skillName: msg.skillName, _skillPath: require('path').join(sk.dir, sk.name, 'SKILL.md'), body };
-                        } else {
-                            this._post({ type: 'error', text: `Skill "${msg.skillName}" not found — check ~/.deepcopilot/skills (or ~/.claude/skills)` });
-                        }
-                    } catch (e) {
-                        this._post({ type: 'error', text: `Skill load failed: ${e.message}` });
+                /* A skill can be typed by hand too: `/skill:<name> [question]` (chosen via
+                   `/skills` or typed literally). The token is stripped from the visible text;
+                   the rest becomes the user's argument. A staged chip arrives as msg.skillName
+                   with msg.text already holding only the question. */
+                let sendText = msg.text;
+                let skillName = msg.skillName || null;
+                if (!skillName) {
+                    const mSk = rawText.match(/^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i);
+                    if (mSk) {
+                        skillName = mSk[1];
+                        sendText = (mSk[2] || '').trim();
                     }
+                }
+                let skillContent = null;
+                // Always resolve skill content from disk — the webview does NOT carry the full
+                // SKILL.md body (it only has name/desc/hint for the UI).
+                if (skillName) {
+                    const res = this._resolveSkillContent(skillName, sendText);
+                    if (res.error) {
+                        this._post({ type: 'error', text: res.error });
+                        /* The message never reached a bubble: give the typed text (and a staged
+                           skill chip) back to the composer. */
+                        this._post({ type: 'restoreInput', text: msg.text || '', skillName: msg.skillName || null });
+                        break;
+                    }
+                    skillContent = res.skillContent;
                 }
                 // Resolve any inline #<ref>:<arg> tokens (e.g. #symbol:Foo) the
                 // user did not commit as chips. Race-free: we resolve here
@@ -693,7 +702,9 @@ class ChatViewProvider {
                         }
                     }
                 }
-                this._loop.handleSend(msg.text, attachments, skillContent);
+                this._loop.handleSend(sendText, attachments, skillContent, {
+                    onRejected: () => this._post({ type: 'restoreInput', text: msg.text || '', skillName: msg.skillName || null }),
+                });
                 break;
             }
             case 'stop': {
@@ -1569,6 +1580,29 @@ class ChatViewProvider {
         if (stripped.trim()) this._loop.handleSend(stripped);
     }
 
+    /* Resolve a skill by name (canonical or case-insensitive) into the synthetic-read body the
+       agent loop injects. Shared by the /skill:<name> send path and by editing a skill turn. */
+    _resolveSkillContent(skillName, userArgText) {
+        try {
+            const { discoverSkills } = require('../skills');
+            const all = discoverSkills(wsRoot());
+            const want = String(skillName || '').trim();
+            const sk = all.find(s => s.name === want)
+                || all.find(s => s.name.toLowerCase() === want.toLowerCase());
+            if (!sk) {
+                return { error: `Skill "${want}" not found — check ~/.deepcopilot/skills (or ~/.claude/skills)` };
+            }
+            const rawBody = sk.content.replace(/^---[\s\S]*?---\r?\n/, '').trim();
+            const userArg = String(userArgText || '').trim();
+            const body = rawBody.includes('$ARGUMENTS')
+                ? rawBody.replace(/\$ARGUMENTS/g, userArg)
+                : rawBody + (userArg ? `\n\nUser argument: ${userArg}` : '');
+            return { skillContent: { _skillName: sk.name, _skillPath: require('path').join(sk.dir, sk.name, 'SKILL.md'), body } };
+        } catch (e) {
+            return { error: `Skill load failed: ${e.message}` };
+        }
+    }
+
     _handleEditUserMessage(msg) {
         const run = this._activeRun();
         if (!run || run.busy) return;
@@ -1591,12 +1625,41 @@ class ChatViewProvider {
         const newText = String(msg.text || '').trim();
         // Either numbering is enough: the shipped client sends both, one that sends only the
         // distance from the end should not be ignored.
-        if (!newText || !(Number(msg.index) >= 0 || Number(msg.indexFromEnd) >= 0)) return;
+        if ((!newText && !msg.skillName) || !(Number(msg.index) >= 0 || Number(msg.indexFromEnd) >= 0)) return;
 
         const run = this._activeRun();
         if (run?.busy && run?.abortCtrl) { try { run.abortCtrl.abort(); } catch {} run.busy = false; }
 
         const fromEnd = Number(msg.indexFromEnd);
+        /* Editing keeps the skill of the message: the webview sends it back with badge-edited
+           turns; if that is missing (older client), fall back to the echo or the stored record. */
+        let skillName = String(msg.skillName || '').trim() || null;
+        if (!skillName && run && Array.isArray(run.events)) {
+            const echoes = [];
+            for (let i = 0; i < run.events.length; i++) if (run.events[i]?.type === 'userEcho') echoes.push(i);
+            const pos = Number.isFinite(fromEnd) ? echoes.length - 1 - fromEnd : idx;
+            if (pos >= 0 && pos < echoes.length) skillName = String(run.events[echoes[pos]]?.skill || '').trim() || null;
+        }
+        if (!skillName && this._store.sessionId) {
+            const s0 = this._store.all().find(x => x.id === this._store.sessionId);
+            if (s0 && Array.isArray(s0.messages)) {
+                const users0 = s0.messages.map((m, i) => (m.role === 'user' ? i : -1)).filter(i => i >= 0);
+                const pos = Number.isFinite(fromEnd) ? users0.length - 1 - fromEnd : idx;
+                if (pos >= 0 && pos < users0.length) skillName = String(s0.messages[users0[pos]]?.skill || '').trim() || null;
+            }
+        }
+        /* Resolve BEFORE cutting anything: a skill that no longer exists must not destroy the
+           history when the edited turn cannot be sent. */
+        let skillContent = null;
+        if (skillName) {
+            const res = this._resolveSkillContent(skillName, newText);
+            if (res.error) {
+                this._post({ type: 'error', text: res.error });
+                this._post({ type: 'restoreInput', text: newText, skillName: skillName });
+                return;
+            }
+            skillContent = res.skillContent;
+        }
         if (run) {
             const dropped = _editDroppedTurns(run.messages, msg);
             Logger.info('EDIT_TURN', { sid: this._store.sessionId, dropped, index: idx, indexFromEnd: Number(msg.indexFromEnd) });
@@ -1635,7 +1698,9 @@ class ChatViewProvider {
                 await this._store.set(list);
             }
         }
-        this._loop.handleSend(newText);
+        this._loop.handleSend(newText, [], skillContent, {
+            onRejected: () => this._post({ type: 'restoreInput', text: newText, skillName: skillName }),
+        });
     }
 
     // ─── Public API for extension commands ──────────────────────────────────

@@ -132,6 +132,10 @@ class AgentLoop {
         // user). Skip user-input handling — the wake digest is already queued in
         // run._pendingWakeEvents and will be injected at the top of the agent loop.
         const autoResume = options && options.autoResume ? options.autoResume : null;
+        /* When a send is refused before a user bubble is echoed (empty, busy, no API key), the
+           caller can hand the text back to the composer instead of losing what was typed. */
+        const onRejected = options && typeof options.onRejected === 'function' ? options.onRejected : null;
+        const reject = (reason) => { try { if (onRejected) onRejected(reason); } catch { /* never throw */ } };
 
         if (!autoResume) {
             // Allow attachment-only turns (e.g. user sent just `#symbol:Foo` with
@@ -139,12 +143,12 @@ class AgentLoop {
             // attachment payload to ground the model on.
             const hasText = !!(text && text.trim());
             const hasAtt  = Array.isArray(attachments) && attachments.length > 0;
-            if (!hasText && !hasAtt) return;
+            if (!hasText && !hasAtt && !skillContent) { reject('empty'); return; }
         }
 
         const _busyCheckSid = autoResume ? autoResume.sid : this._store.sessionId;
         const existingActive = this._getRun(_busyCheckSid);
-        if (existingActive && existingActive.busy) return;
+        if (existingActive && existingActive.busy) { reject('busy'); return; }
 
         const cfg      = vscode.workspace.getConfiguration('deepseekAgent');
         const provider = str(cfg.get('provider')) || 'deepseek';
@@ -153,6 +157,7 @@ class AgentLoop {
         const needsKey = !getProvider(provider)?.noApiKey;
         if (needsKey && !apiKey) {
             this._post({ type: 'error', text: t('apiKeyMissing') });
+            reject('no-api-key');
             return;
         }
 
@@ -198,7 +203,11 @@ class AgentLoop {
         const estScale = this._store.estScale(sid);
 
         // Attachments and images: their order is what the prompt cache keys on.
-        let userContent = this._buildUserContent({ text, attachments, autoResume });
+        // A skill-only invocation (chip with no question, `/skill:<name>` alone) still needs a
+        // non-empty user line for the API — the SOP itself arrives as the synthetic read_file.
+        const modelText = (text && text.trim()) ? text
+            : (skillContent && !autoResume ? 'Follow the loaded skill instructions.' : text);
+        let userContent = this._buildUserContent({ text: modelText, attachments, autoResume });
         // Skill injection: simulate a read_file tool call + result BEFORE the user message.
         // This mirrors exactly how GitHub Copilot works: the model "reads" the SKILL.md via
         // tool call, then acts on it as self-obtained instructions rather than user-injected text.
@@ -209,6 +218,9 @@ class AgentLoop {
         const body      = typeof skillContent === 'string' ? skillContent : skillContent.body;
         injectSyntheticSkillRead(run.messages, skillName, body, skillPath);
         }
+        /* Kept across a yield/auto-resume of the same turn (that continuation must not wipe the
+           skill before the turn is finally persisted). */
+        if (!autoResume) run.skillUsed = (skillContent && skillContent._skillName) || null;
 
         // Reset the per-turn yield budget and the "summary-before-sleep" nudge
         // guard at the start of EVERY turn (user-triggered and auto-resumed
@@ -267,7 +279,7 @@ class AgentLoop {
             }
             run.messages.push({ role: 'user', content: userContent });
             Logger.info('USER_SEND', { sid, len: (text || '').length, model, baseUrl, mode, text: (text || '').slice(0, 2000) });
-            this._postToRun(run, { type: 'userEcho', text });
+            this._postToRun(run, { type: 'userEcho', text, skill: run.skillUsed || null });
             this._postToRun(run, { type: 'replyStart' });
             this._postSessionList();
         }
@@ -740,7 +752,7 @@ class AgentLoop {
             const se0 = (this._store.all() || []).find(x => x.id === sid);
             turnsBefore = (se0 && se0.totals && se0.totals.turns) || 0;
         } catch {}
-        if (!run.discarded && (r.user || r.asst)) {
+        if (!run.discarded && (r.user || r.asst || run.skillUsed)) {
             // Persist the whole turn, not only its last iteration: a turn with
             // tool calls makes one API call per iteration and each reports its
             // own usage, while the session totals (and the footer restored from
@@ -749,7 +761,7 @@ class AgentLoop {
             if (turn.usage) {
                 usageWithCost = Object.assign({}, turn.usage, { cost_cny: turn.cost });
             }
-            await this._store.append(sid, r.user, r.asst, r.thoughts, usageWithCost, run.messages);
+            await this._store.append(sid, r.user, r.asst, r.thoughts, usageWithCost, run.messages, run.skillUsed || null);
             this._store.maybeAutoName(
                 sid, r.user, r.asst,
                 () => this._context.secrets.get('deepseekAgent.apiKey'),

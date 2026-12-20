@@ -600,12 +600,12 @@ class SessionStore {
      * @param {object}   usage        — { prompt_tokens, completion_tokens, cost_cny, … }
      * @param {object[]} apiMessages  — full API-format history to persist
      */
-    async append(sid, userText, asstText, thoughts, usage, apiMessages) {
+    async append(sid, userText, asstText, thoughts, usage, apiMessages, userSkill = null) {
         if (!sid) return;
         // Issue #142 P3-1: allow apiMessages-only updates (used by the
         // /compact command which persists a compacted history without
         // adding a new user/assistant turn).
-        if (!userText && !asstText && apiMessages === undefined) return;
+        if (!userText && !userSkill && !asstText && apiMessages === undefined) return;
         const list = this.all();
         let s = list.find(x => x.id === sid);
         if (!s) {
@@ -643,7 +643,13 @@ class SessionStore {
         const KEEP_HISTORY = policy.keepTail;    // was a hardcoded 200
 
         const ts = Date.now();
-        if (userText) s.messages.push({ role: 'user', text: userText, ts });
+        // A skill-only turn (`/skill:<name>` with no question) persists an empty-text user
+        // message carrying the skill name, so the badge survives a session reload.
+        if (userText || userSkill) {
+            const um = { role: 'user', text: userText || '', ts };
+            if (userSkill) um.skill = String(userSkill);
+            s.messages.push(um);
+        }
         if (asstText || thoughts) s.messages.push({ role: 'assistant', text: asstText || '', thoughts: thoughts || '', ts });
 
         if (apiMessages !== undefined) {
@@ -975,6 +981,7 @@ class SessionStore {
         const s = list.find(x => x.id === sid);
         if (!s) return;
         if (s.msgCount > 2) return; // only name on first turn
+        if (!String(userText || '').trim() && !String(asstText || '').trim()) return;
         const originalPrefix = (userText || '').slice(0, 40);
         if (s.title && s.title !== originalPrefix && s.title !== t('sessionUntitled')) return;
 
